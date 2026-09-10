@@ -7,7 +7,7 @@ from src.interfaces.live_broker import LiveBrokerClient
 def sync_journal(broker: LiveBrokerClient, journal_path: str):
     """
     Legge il trading_journal.csv, trova i trade senza Esito_EUR (aperti),
-    verifica su IG se sono stati chiusi e aggiorna il CSV con il PnL.
+    verifica sul broker se sono stati chiusi e aggiorna il CSV con il PnL.
     """
     if not os.path.exists(journal_path):
         return
@@ -38,7 +38,7 @@ def sync_journal(broker: LiveBrokerClient, journal_path: str):
 
     open_trades_indices = [
         i for i, r in enumerate(rows) 
-        if r[idx_esito_eur].strip() == "" and "Ticket IG:" in r[idx_note]
+        if r[idx_esito_eur].strip() == "" and "Ticket Broker:" in r[idx_note]
     ]
 
     if not open_trades_indices:
@@ -46,7 +46,7 @@ def sync_journal(broker: LiveBrokerClient, journal_path: str):
 
     print(f"[Sync] Trovati {len(open_trades_indices)} trade aperti nel Journal. Verifica chiusura in corso...")
 
-    # Fetch IG data
+    # Fetch broker data
     activities = broker.get_recent_activity(days=5)
     transactions = broker.get_recent_transactions(days=5)
 
@@ -55,8 +55,8 @@ def sync_journal(broker: LiveBrokerClient, journal_path: str):
     for i in open_trades_indices:
         row = rows[i]
         ticket_note = row[idx_note]
-        # Estrai il ticket ID originale (es. "Ticket IG: ST96W4AC" -> "ST96W4AC")
-        original_ticket = ticket_note.replace("Ticket IG:", "").strip()
+        # Estrai il ticket ID originale (es. "Ticket Broker: ST96W4AC" -> "ST96W4AC")
+        original_ticket = ticket_note.replace("Ticket Broker:", "").strip()
 
         # Cerchiamo nell'activity un evento di chiusura per questo ticket
         # L'activity di chiusura ha description "Posizioni chiuse: ST96W4AC" o simili
@@ -70,7 +70,7 @@ def sync_journal(broker: LiveBrokerClient, journal_path: str):
         if closing_activity:
             # Abbiamo trovato la chiusura. Il dealId della chiusura ci serve per trovare la transazione finanziaria
             closing_deal_id = closing_activity.get("dealId", "")
-            # IG spesso aggiunge un prefisso in activity (es. DIAAAAXST99JWAP) ma usa il suffisso corto (ST99JWAP) in transactions
+            # Il broker spesso aggiunge un prefisso in activity (es. DIAAAAXST99JWAP) ma usa il suffisso corto (ST99JWAP) in transactions
             short_close_id = closing_deal_id[-8:] if len(closing_deal_id) > 8 else closing_deal_id
             
             # Cerca nella transazioni

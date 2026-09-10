@@ -295,20 +295,20 @@ def main():
                                 updated = 0
                                 for idx, row in df_sync[open_mask].iterrows():
                                     note = str(row.get("Note_Errori", ""))
-                                    ticket_ig = None
-                                    if "Ticket IG:" in note:
-                                        parts = note.split("Ticket IG: ")
+                                    ticket_broker = None
+                                    if "Ticket Broker:" in note:
+                                        parts = note.split("Ticket Broker: ")
                                         if len(parts) > 1:
-                                            ticket_ig = parts[1].strip()
+                                            ticket_broker = parts[1].strip()
 
-                                    if ticket_ig:
-                                        if ticket_ig in open_tickets:
+                                    if ticket_broker:
+                                        if ticket_broker in open_tickets:
                                             continue
 
                                         short_t = (
-                                            ticket_ig.split("X")[-1]
-                                            if "X" in ticket_ig
-                                            else ticket_ig
+                                            ticket_broker.split("X")[-1]
+                                            if "X" in ticket_broker
+                                            else ticket_broker
                                         )
                                         chiusura_deal_id = None
                                         is_rejected = False
@@ -380,7 +380,7 @@ def main():
             "border-radius: 4px; text-align: center; width: 100%;"
         )
         st.markdown(
-            f'<a href="https://www.ig.com" target="_blank" '
+            f'<a href="https://broker.com" target="_blank" '
             f'style="{btn_style}">🌐 Apri Broker</a>',
             unsafe_allow_html=True
         )

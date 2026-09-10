@@ -8,13 +8,13 @@ from .broker_interface import BrokerInterface
 
 class LiveBrokerClient(BrokerInterface):
     """
-    Implementazione del client API per il broker IG (IG Europe).
+    Implementazione del client API per il broker.
     Utilizza le API REST per connettersi all'ambiente demo o live.
-    NOTA: IG utilizza gli 'epic' (es. CS.D.EURUSD.MINI.IP) al posto
+    NOTA: Il broker utilizza gli 'epic' (es. CS.D.EURUSD.MINI.IP) al posto
     dei simboli standard.
     """
 
-    # Mapper per convertire i simboli standard negli EPIC di IG
+    # Mapper per convertire i simboli standard negli ID strumento del broker
     SYMBOL_TO_EPIC = {
         "S&P 500": "IX.D.SPTRD.IBE.IP",
         "NASDAQ 100": "IX.D.NASDAQ.IBE.IP",
@@ -60,9 +60,9 @@ class LiveBrokerClient(BrokerInterface):
         self.environment = environment or os.getenv("BROKER_ENVIRONMENT") or "demo"
 
         if self.environment == "demo":
-            self.base_url = "https://demo-api.ig.com/gateway/deal"
+            self.base_url = "https://demo.api.broker.com/v1"
         else:
-            self.base_url = "https://api.ig.com/gateway/deal"
+            self.base_url = "https://api.broker.com/v1"
         self.cst_token = None
         self.x_sec_token = None
         self._epic_currency_cache = {}
@@ -74,7 +74,7 @@ class LiveBrokerClient(BrokerInterface):
         url = f"{self.base_url}/session"
         headers = {
             "VERSION": "2",
-            "X-IG-API-KEY": self.api_key,
+            "X-API-KEY": self.api_key,
             "Content-Type": "application/json"
         }
         payload = {
@@ -98,7 +98,7 @@ class LiveBrokerClient(BrokerInterface):
     def _get_auth_headers(self, version: str = "1"):
         return {
             "VERSION": version,
-            "X-IG-API-KEY": self.api_key,
+            "X-API-KEY": self.api_key,
             "CST": self.cst_token,
             "X-SECURITY-TOKEN": self.x_sec_token,
             "Content-Type": "application/json",
@@ -209,7 +209,7 @@ class LiveBrokerClient(BrokerInterface):
 
     def get_current_price(self, symbol: str) -> Dict[str, float]:
         """
-        Interroga IG per i prezzi. Converte automaticamente il simbolo in EPIC.
+        Interroga il broker per i prezzi. Converte automaticamente il simbolo in EPIC.
         """
         epic = self._get_epic(symbol)
 
@@ -402,7 +402,7 @@ class LiveBrokerClient(BrokerInterface):
                 "size": str(size),
                 "orderType": "MARKET",
             }
-            # IG richiede un header _method=DELETE per chiudere le posizioni via REST
+            # Il broker richiede un header _method=DELETE per chiudere le posizioni via REST
             res = self._request("POST", url, version="1", payload=payload, custom_headers={"_method": "DELETE"})
             print(f"[LiveBrokerClient] Chiusura posizione {deal_id}: {res.status_code}")
             
@@ -454,7 +454,7 @@ class LiveBrokerClient(BrokerInterface):
         """
         try:
             from datetime import datetime, timedelta
-            # Aggiungiamo 1 giorno a to_date per assicurarci di non escludere le ultime ore a causa del fuso orario di IG (BST/UTC)
+            # Aggiungiamo 1 giorno a to_date per assicurarci di non escludere le ultime ore a causa del fuso orario del broker (BST/UTC)
             to_date = datetime.utcnow() + timedelta(days=1)
             from_date = to_date - timedelta(days=days + 1)
             
@@ -487,11 +487,11 @@ class LiveBrokerClient(BrokerInterface):
             res = self._request("GET", endpoint, version="3")
             if res.status_code == 200:
                 data = res.json()
-                return data.get("activities", data.get("activities", []))  # IG V3 returns flat list or activities array depending on exact endpoint? Actually V3 returns flat list or "activities"? 
-                # Let's just return res.json() if it's a list, or .get('activities', []) if it's a dict. Wait, the API response earlier was a flat array inside the dict? Wait, the response printed earlier started with `[` but wait, it didn't print the start. Let's return data.get("activities", []) if it's a dict. Wait, looking at my `test_ig_history.py` output, it was just printing the list elements... Wait, my python script did `json.dumps(res.json(), indent=2)`.
+                return data.get("activities", data.get("activities", []))  # La V3 API returns flat list or activities array depending on exact endpoint? Actually V3 returns flat list or "activities"? 
+                # Let's just return res.json() if it's a list, or .get('activities', []) if it's a dict. Wait, the API response earlier was a flat array inside the dict? Wait, the response printed earlier started with `[` but wait, it didn't print the start. Let's return data.get("activities", []) if it's a dict. Wait, looking at my `test_history.py` output, it was just printing the list elements... Wait, my python script did `json.dumps(res.json(), indent=2)`.
                 # If res.json() is a dict with "activities": [...] we use get.
             
-            # Since IG API V3 activity sometimes returns 'activities'
+            # Since La V3 API activity sometimes returns 'activities'
             if isinstance(res.json(), dict):
                 return res.json().get("activities", [])
             elif isinstance(res.json(), list):

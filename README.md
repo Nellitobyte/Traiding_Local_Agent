@@ -169,7 +169,7 @@ The broker integration layer is abstracted in `src/interfaces/`:
 
 * **`BrokerInterface`** (`src/interfaces/broker_interface.py`):
   Standard contract defining `get_account_balance()`, `get_current_price()`, `execute_trade()`, `place_pending_order()`, `get_open_positions()`, and `close_position()`.
-* **`LiveBrokerClient`** (`src/interfaces/ig_client.py`):
+* **`LiveBrokerClient`** (`src/interfaces/live_broker.py`):
   Production adapter for Live REST Broker REST API (Demo & Live environments). Includes:
   * Automatic session renewal handling HTTP 401/403 status codes by regenerating `CST` and `X-SECURITY-TOKEN` headers.
   * Asynchronous order confirmation polling (`confirms/{dealReference}`) to retrieve definitive ticket IDs.

@@ -114,7 +114,7 @@ def node_agente_journal(state: Dict[str, Any]) -> Dict[str, Any]:
     )
     motivazione_llm = decision.get("reasoning", "")
     ticket_id = decision.get("ticket_id", "")
-    note_errori = f"Ticket IG: {ticket_id}" if ticket_id else ""
+    note_errori = f"Ticket Broker: {ticket_id}" if ticket_id else ""
 
     row_data = [
         unique_id, date, symbol, action, strategy, rischio_eur,

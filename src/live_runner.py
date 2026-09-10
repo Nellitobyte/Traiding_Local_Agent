@@ -164,7 +164,7 @@ def run_live_loop():
 
     if is_mock_broker():
         print("[Live Runner] Attenzione: USE_MOCK_BROKER è True. "
-              "Imposta a False nel file .env per usare le API reali IG.")
+              "Imposta a False nel file .env per usare le API reali del broker.")
         return
 
     broker = None
@@ -178,7 +178,7 @@ def run_live_loop():
     notified_end_time = False
     notified_all_closed = False
     
-    # Track pending positions locally to bridge the IG API sync delay
+    # Track pending positions locally to bridge the API sync delay
     pending_positions = []
 
     while True:
@@ -305,9 +305,9 @@ def run_live_loop():
             sync_journal(broker, JOURNAL_FILE)
             metrics = get_daily_metrics(JOURNAL_FILE, balance)
 
-            # Merge pending positions: remove them if they finally appeared in IG API
-            ig_ticket_ids = {p.get("ticket_id") for p in positions if p.get("ticket_id")}
-            pending_positions = [p for p in pending_positions if p.get("ticket_id") not in ig_ticket_ids]
+            # Merge pending positions: remove them if they finally appeared in the broker API
+            broker_ticket_ids = {p.get("ticket_id") for p in positions if p.get("ticket_id")}
+            pending_positions = [p for p in pending_positions if p.get("ticket_id") not in broker_ticket_ids]
 
             bot_positions = [
                 p for p in positions 
@@ -471,7 +471,7 @@ def run_live_loop():
                 if ticket_id:
                     print(f"  +++ ESEGUITO TRADE su {symbol}! "
                           "+++")
-                    # Aggiungiamo manualmente la posizione a bot_positions in attesa che l'API IG si sincronizzi
+                    # Aggiungiamo manualmente la posizione a bot_positions in attesa che l'API del broker si sincronizzi
                     # Questo previene l'apertura di nuovi trade sullo stesso asset nel loop successivo
                     bot_positions.append({
                         "ticket_id": ticket_id,
@@ -481,7 +481,7 @@ def run_live_loop():
                     })
                     pending_positions.append(bot_positions[-1])
                     
-                    # Rileggi le posizioni (potrebbe non mostrare subito il trade a causa del delay IG)
+                    # Rileggi le posizioni (potrebbe non mostrare subito il trade a causa del delay del broker)
                     positions = broker.get_open_positions()
 
         except Exception as e:

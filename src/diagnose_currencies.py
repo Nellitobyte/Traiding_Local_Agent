@@ -9,26 +9,26 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__))))
 load_dotenv(os.path.join(os.path.dirname(__file__), '..', 'configs', '.env'))
 
 def main():
-    api_key = os.getenv("IG_API_KEY")
-    username = os.getenv("IG_USERNAME")
-    password = os.getenv("IG_PASSWORD")
-    base_url = "https://demo-api.ig.com/gateway/deal"
+    api_key = os.getenv("BROKER_API_KEY")
+    username = os.getenv("BROKER_USERNAME")
+    password = os.getenv("BROKER_PASSWORD")
+    base_url = "https://demo.api.broker.com/v1"
 
     if not api_key or not username or not password:
-        print("[AVVISO] Credenziali IG non configurate in configs/.env. Diagnostica saltata.")
+        print("[AVVISO] Credenziali Broker non configurate in configs/.env. Diagnostica saltata.")
         return
 
     auth_res = requests.post(
         f"{base_url}/session",
         json={"identifier": username, "password": password},
-        headers={"VERSION": "2", "X-IG-API-KEY": api_key, "Content-Type": "application/json"}
+        headers={"VERSION": "2", "X-API-KEY": api_key, "Content-Type": "application/json"}
     )
     print(f"Auth: {auth_res.status_code}, Account: {auth_res.json().get('currentAccountId')}")
     cst = auth_res.headers.get("CST")
     xst = auth_res.headers.get("X-SECURITY-TOKEN")
 
     def h(ver="1"):
-        return {"VERSION": ver, "X-IG-API-KEY": api_key, "CST": cst, "X-SECURITY-TOKEN": xst,
+        return {"VERSION": ver, "X-API-KEY": api_key, "CST": cst, "X-SECURITY-TOKEN": xst,
                 "Content-Type": "application/json", "Accept": "application/json; charset=UTF-8"}
 
     # Test with GBP/USD CFD - the one that worked yesterday with old key

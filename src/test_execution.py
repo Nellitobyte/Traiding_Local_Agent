@@ -15,8 +15,8 @@ from src.interfaces.live_broker import LiveBrokerClient
 
 def main():
     print("=== INIZIALIZZAZIONE ===")
-    if not os.getenv("IG_API_KEY") or not os.getenv("IG_USERNAME"):
-        print("[AVVISO] Credenziali IG non configurate in configs/.env. Esecuzione saltata.")
+    if not os.getenv("BROKER_API_KEY") or not os.getenv("BROKER_USERNAME"):
+        print("[AVVISO] Credenziali Broker non configurate in configs/.env. Esecuzione saltata.")
         return
 
     client = LiveBrokerClient()
@@ -52,7 +52,7 @@ def main():
         print("  [X] ORDINE RIFIUTATO")
         print("  Il server Demo potrebbe avere un blocco temporaneo.")
         print("  Riprova tra qualche ora oppure verifica manualmente")
-        print("  piazzando un ordine dalla piattaforma web IG.")
+        print("  piazzando un ordine dalla piattaforma web del broker.")
 
     # Test 3: Posizioni aperte
     print("\n=== POSIZIONI APERTE ===")
