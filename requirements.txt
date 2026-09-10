@@ -1,0 +1,15 @@
+langgraph
+langchain
+langchain-google-genai
+pandas
+python-dotenv
+MetaTrader5
+requests
+pydantic
+langchain-ollama
+yfinance
+streamlit>=1.58.0
+streamlit-autorefresh>=1.0.1
+psutil>=7.2.2
+GPUtil>=1.4.0
+python-dateutil>=2.9.0
