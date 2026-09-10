@@ -264,16 +264,16 @@ def main():
                 try:
                     from src.config import load_project_env
                     import importlib
-                    if "src.interfaces.ig_client" in sys.modules:
+                    if "src.interfaces.live_broker" in sys.modules:
                         importlib.reload(
-                            sys.modules["src.interfaces.ig_client"]
+                            sys.modules["src.interfaces.live_broker"]
                         )
-                    from src.interfaces.ig_client import IGClient
+                    from src.interfaces.live_broker import LiveBrokerClient
 
                     load_project_env()
                     # Forza nuova istanza per metodi aggiornati
-                    client = IGClient()
-                    st.session_state["ig_client"] = client
+                    client = LiveBrokerClient()
+                    st.session_state["live_broker"] = client
                     csv_path_sync = os.path.join(
                         BASE_PATH, "data", "trading_journal.csv"
                     )
@@ -456,8 +456,8 @@ def main():
         # --- RECUPERO SALDO E CAPITALE INIZIALE ---
         import time
         current_balance = 10000.0
-        if "ig_client" in st.session_state and st.session_state.get("has_broker"):
-            client = st.session_state["ig_client"]
+        if "live_broker" in st.session_state and st.session_state.get("has_broker"):
+            client = st.session_state["live_broker"]
             last_time = st.session_state.get("last_balance_time", 0)
             if time.time() - last_time > 60:
                 try:
@@ -631,24 +631,24 @@ def main():
 
     with tab1:
         st.markdown("### Posizioni Attive sul Broker")
-        has_client = "ig_client" in st.session_state
+        has_client = "live_broker" in st.session_state
         has_method = (
             has_client
             and hasattr(
-                st.session_state["ig_client"], "get_recent_transactions"
+                st.session_state["live_broker"], "get_recent_transactions"
             )
         )
         if not has_client or not has_method:
             try:
                 import importlib
-                if "src.interfaces.ig_client" in sys.modules:
+                if "src.interfaces.live_broker" in sys.modules:
                     importlib.reload(
-                        sys.modules["src.interfaces.ig_client"]
+                        sys.modules["src.interfaces.live_broker"]
                     )
-                from src.interfaces.ig_client import IGClient
+                from src.interfaces.live_broker import LiveBrokerClient
                 from src.config import load_project_env
                 load_project_env()
-                st.session_state["ig_client"] = IGClient()
+                st.session_state["live_broker"] = LiveBrokerClient()
                 st.session_state["has_broker"] = True
             except Exception as e:
                 st.session_state["has_broker"] = False
@@ -656,7 +656,7 @@ def main():
 
         if st.session_state.get("has_broker"):
             try:
-                positions = st.session_state["ig_client"].get_open_positions()
+                positions = st.session_state["live_broker"].get_open_positions()
                 if positions:
                     pos_list = []
                     for p in positions:

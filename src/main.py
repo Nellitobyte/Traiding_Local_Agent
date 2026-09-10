@@ -20,11 +20,11 @@ def run_simulation(initial_state: TradingState):
     if not is_mock_broker():
         print(
             "[Simulation] USE_MOCK_BROKER is False. "
-            "Dynamically loading IGClient..."
+            "Dynamically loading LiveBrokerClient..."
         )
-        from src.interfaces.ig_client import IGClient
+        from src.interfaces.live_broker import LiveBrokerClient
         try:
-            broker = IGClient()
+            broker = LiveBrokerClient()
             symbol = initial_state.get("current_symbol", "S&P 500")
             balance = broker.get_account_balance()
             prices = broker.get_current_price(symbol)
@@ -48,7 +48,7 @@ def run_simulation(initial_state: TradingState):
             initial_state["market_data"]["price_bid"] = prices.get("bid", 0.0)
             initial_state["market_data"]["price_ask"] = prices.get("ask", 0.0)
         except Exception as e:
-            print(f"[Simulation] Errore nel caricamento dati di IGClient: {e}")
+            print(f"[Simulation] Errore nel caricamento dati di LiveBrokerClient: {e}")
 
     app = create_graph()
 

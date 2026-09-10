@@ -2,9 +2,9 @@ import os
 import csv
 from datetime import datetime, timezone
 import json
-from src.interfaces.ig_client import IGClient
+from src.interfaces.live_broker import LiveBrokerClient
 
-def sync_journal(broker: IGClient, journal_path: str):
+def sync_journal(broker: LiveBrokerClient, journal_path: str):
     """
     Legge il trading_journal.csv, trova i trade senza Esito_EUR (aperti),
     verifica su IG se sono stati chiusi e aggiorna il CSV con il PnL.

@@ -6,7 +6,7 @@ from typing import Dict, Any, List
 from .broker_interface import BrokerInterface
 
 
-class IGClient(BrokerInterface):
+class LiveBrokerClient(BrokerInterface):
     """
     Implementazione del client API per il broker IG (IG Europe).
     Utilizza le API REST per connettersi all'ambiente demo o live.
@@ -54,10 +54,10 @@ class IGClient(BrokerInterface):
         api_key: str = None,
         environment: str = None,
     ):
-        self.username = username or os.getenv("IG_USERNAME")
-        self.password = password or os.getenv("IG_PASSWORD")
-        self.api_key = api_key or os.getenv("IG_API_KEY")
-        self.environment = environment or os.getenv("IG_ENVIRONMENT") or "demo"
+        self.username = username or os.getenv("BROKER_USERNAME")
+        self.password = password or os.getenv("BROKER_PASSWORD")
+        self.api_key = api_key or os.getenv("BROKER_API_KEY")
+        self.environment = environment or os.getenv("BROKER_ENVIRONMENT") or "demo"
 
         if self.environment == "demo":
             self.base_url = "https://demo-api.ig.com/gateway/deal"
@@ -90,9 +90,9 @@ class IGClient(BrokerInterface):
             self.x_sec_token = response.headers.get("X-SECURITY-TOKEN")
             if not self.cst_token or not self.x_sec_token:
                 raise ValueError("Authentication succeeded but CST or X-SECURITY-TOKEN headers are missing.")
-            print("[IGClient] Autenticazione completata con successo.")
+            print("[LiveBrokerClient] Autenticazione completata con successo.")
         except Exception as e:
-            print(f"[IGClient] Errore di autenticazione API: {e}")
+            print(f"[LiveBrokerClient] Errore di autenticazione API: {e}")
             raise e
 
     def _get_auth_headers(self, version: str = "1"):
@@ -131,11 +131,11 @@ class IGClient(BrokerInterface):
                 # If 401/403, try to re-authenticate and retry once
                 if response.status_code in [401, 403] and not reauthenticated:
                     try:
-                        print(f"[IGClient] 401/403 Error details: {response.text}")
+                        print(f"[LiveBrokerClient] 401/403 Error details: {response.text}")
                     except Exception:
                         pass
                     print(
-                        f"[IGClient] Request returned {response.status_code}. "
+                        f"[LiveBrokerClient] Request returned {response.status_code}. "
                         "Re-authenticating..."
                     )
                     self._authenticate()
@@ -146,7 +146,7 @@ class IGClient(BrokerInterface):
                     response = req_func(url, json=payload, headers=headers, timeout=15.0)
                     if response.status_code >= 400:
                         try:
-                            print(f"[IGClient] Error details after retry: {response.text}")
+                            print(f"[LiveBrokerClient] Error details after retry: {response.text}")
                         except Exception:
                             pass
                 
@@ -158,14 +158,14 @@ class IGClient(BrokerInterface):
                 
             except (requests.exceptions.RequestException, requests.exceptions.HTTPError) as e:
                 if attempt == max_retries:
-                    print(f"[IGClient] Request failed after {max_retries} retries: {e}")
+                    print(f"[LiveBrokerClient] Request failed after {max_retries} retries: {e}")
                     if isinstance(e, requests.exceptions.HTTPError) and hasattr(e, 'response') and e.response is not None:
                         return e.response
                     raise e
                 
                 jitter = random.uniform(0.0, 0.5)
                 sleep_time = base_delay * (2 ** attempt) + jitter
-                print(f"[IGClient] Request failed due to {e}. Retrying in {sleep_time:.2f}s (Attempt {attempt+1}/{max_retries})...")
+                print(f"[LiveBrokerClient] Request failed due to {e}. Retrying in {sleep_time:.2f}s (Attempt {attempt+1}/{max_retries})...")
                 time.sleep(sleep_time)
 
     def _poll_confirmation(self, deal_reference: str) -> str:
@@ -181,13 +181,13 @@ class IGClient(BrokerInterface):
                 deal_status = data.get("dealStatus")
                 deal_id = data.get("dealId")
                 print(
-                    f"[IGClient] Polling confirmation attempt {attempt+1}: "
+                    f"[LiveBrokerClient] Polling confirmation attempt {attempt+1}: "
                     f"status={status}, dealStatus={deal_status}, dealId={deal_id}"
                 )
                 if status in ["CONFIRMED", "OPENED"] or deal_status == "ACCEPTED":
                     return deal_id
             except Exception as e:
-                print(f"[IGClient] Error during confirmation polling: {e}")
+                print(f"[LiveBrokerClient] Error during confirmation polling: {e}")
         return ""
 
     def get_account_balance(self) -> float:
@@ -204,7 +204,7 @@ class IGClient(BrokerInterface):
                     return float(acc.get("balance", {}).get("balance", 0.0))
             return 0.0
         except Exception as e:
-            print(f"[IGClient] Errore nel recupero saldo: {e}")
+            print(f"[LiveBrokerClient] Errore nel recupero saldo: {e}")
             return 0.0
 
     def get_current_price(self, symbol: str) -> Dict[str, float]:
@@ -232,7 +232,7 @@ class IGClient(BrokerInterface):
                 "pip_value": float(response_data.get("instrument", {}).get("valueOfOnePip", 1.0))
             }
         except Exception as e:
-            print(f"[IGClient] Errore nel recupero prezzo per {epic}: {e}")
+            print(f"[LiveBrokerClient] Errore nel recupero prezzo per {epic}: {e}")
             return {"bid": 0.0, "ask": 0.0, "pip_value": 1.0}
 
     def execute_trade(
@@ -241,7 +241,7 @@ class IGClient(BrokerInterface):
         sl_distance: float = 0.0, trailing_step: float = 10.0
     ) -> str:
         epic = self._get_epic(symbol)
-        print(f"[IGClient] Esecuzione Market Order su {symbol} (EPIC: {epic})")
+        print(f"[LiveBrokerClient] Esecuzione Market Order su {symbol} (EPIC: {epic})")
         payload = {
             "epic": epic,
             "expiry": "-" if "IX.D" in epic else "DFB",
@@ -269,7 +269,7 @@ class IGClient(BrokerInterface):
             )
             if response.status_code >= 400:
                 try:
-                    print(f"[IGClient] execute_trade error: {response.text}")
+                    print(f"[LiveBrokerClient] execute_trade error: {response.text}")
                 except Exception:
                     pass
             response.raise_for_status()
@@ -278,7 +278,7 @@ class IGClient(BrokerInterface):
                 return ""
             return self._poll_confirmation(deal_reference)
         except Exception as e:
-            print(f"[IGClient] Errore in execute_trade: {e}")
+            print(f"[LiveBrokerClient] Errore in execute_trade: {e}")
             return ""
 
     def place_pending_order(
@@ -293,7 +293,7 @@ class IGClient(BrokerInterface):
     ) -> str:
         epic = self._get_epic(symbol)
         print(
-            f"[IGClient] Inserimento {order_type} Order su {symbol} "
+            f"[LiveBrokerClient] Inserimento {order_type} Order su {symbol} "
             f"(EPIC: {epic}) al prezzo {price}"
         )
         payload = {
@@ -325,7 +325,7 @@ class IGClient(BrokerInterface):
                 return ""
             return self._poll_confirmation(deal_reference)
         except Exception as e:
-            print(f"[IGClient] Errore in place_pending_order: {e}")
+            print(f"[LiveBrokerClient] Errore in place_pending_order: {e}")
             return ""
 
     def get_open_positions(self) -> List[Dict[str, Any]]:
@@ -368,7 +368,7 @@ class IGClient(BrokerInterface):
                 })
             return normalized_positions
         except Exception as e:
-            print(f"[IGClient] Errore nel recupero posizioni aperte: {e}")
+            print(f"[LiveBrokerClient] Errore nel recupero posizioni aperte: {e}")
             return []
 
     def close_position(self, deal_id: str, direction: str = None, size: float = None) -> bool:
@@ -391,7 +391,7 @@ class IGClient(BrokerInterface):
                     if size is None:
                         size = found.get("size")
                 else:
-                    print(f"[IGClient] Impossibile trovare dealId {deal_id} tra le posizioni aperte per auto-rilevamento.")
+                    print(f"[LiveBrokerClient] Impossibile trovare dealId {deal_id} tra le posizioni aperte per auto-rilevamento.")
                     if direction is None or size is None:
                         return False
 
@@ -404,7 +404,7 @@ class IGClient(BrokerInterface):
             }
             # IG richiede un header _method=DELETE per chiudere le posizioni via REST
             res = self._request("POST", url, version="1", payload=payload, custom_headers={"_method": "DELETE"})
-            print(f"[IGClient] Chiusura posizione {deal_id}: {res.status_code}")
+            print(f"[LiveBrokerClient] Chiusura posizione {deal_id}: {res.status_code}")
             
             if res.status_code == 200:
                 conf_ref = res.json().get("dealReference", "")
@@ -413,7 +413,7 @@ class IGClient(BrokerInterface):
             return False
             
         except Exception as e:
-            print(f"[IGClient] Errore in close_position per dealId {deal_id}: {e}")
+            print(f"[LiveBrokerClient] Errore in close_position per dealId {deal_id}: {e}")
             return False
 
     def update_position(self, deal_id: str, sl: float = 0.0, tp: float = 0.0, 
@@ -436,7 +436,7 @@ class IGClient(BrokerInterface):
                     payload["trailingStopIncrement"] = str(trailing_step)
             
             res = self._request("PUT", url, version="2", payload=payload)
-            print(f"[IGClient] Update posizione {deal_id}: {res.status_code}")
+            print(f"[LiveBrokerClient] Update posizione {deal_id}: {res.status_code}")
             
             if res.status_code == 200:
                 conf_ref = res.json().get("dealReference", "")
@@ -445,7 +445,7 @@ class IGClient(BrokerInterface):
             return False
             
         except Exception as e:
-            print(f"[IGClient] Errore in update_position per dealId {deal_id}: {e}")
+            print(f"[LiveBrokerClient] Errore in update_position per dealId {deal_id}: {e}")
             return False
 
     def get_recent_transactions(self, days=7) -> List[Dict[str, Any]]:
@@ -468,7 +468,7 @@ class IGClient(BrokerInterface):
                 return data.get("transactions", [])
             return []
         except Exception as e:
-            print(f"[IGClient] Errore in get_recent_transactions: {e}")
+            print(f"[LiveBrokerClient] Errore in get_recent_transactions: {e}")
             return []
 
     def get_recent_activity(self, days=7) -> List[Dict[str, Any]]:
@@ -498,5 +498,5 @@ class IGClient(BrokerInterface):
                 return res.json()
             return []
         except Exception as e:
-            print(f"[IGClient] Errore in get_recent_activity: {e}")
+            print(f"[LiveBrokerClient] Errore in get_recent_activity: {e}")
             return []

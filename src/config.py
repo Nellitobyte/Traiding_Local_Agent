@@ -44,7 +44,7 @@ def load_project_env() -> Optional[str]:
 def is_mock_broker() -> bool:
     """
     Restituisce True se deve essere usato il broker simulato (MockBroker),
-    False altrimenti (carica IGClient).
+    False altrimenti (carica LiveBrokerClient).
     """
     return os.getenv("USE_MOCK_BROKER", "true").lower() == "true"
 

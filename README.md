@@ -18,7 +18,7 @@ Built with **LangGraph**, the system models the complete decision lifecycle as a
 * **Deterministic Risk Layer**: Fully separates LLM qualitative pattern recognition from monetary calculations. Position sizing, stop-loss / take-profit levels, and minimum risk-to-reward ($R:R \ge 2.0$) thresholds are enforced strictly via deterministic Python mathematical formulas.
 * **Psychological & Behavioral Circuit Breakers**: Built-in emotional controls halt operations after consecutive daily losses or severe drawdowns to prevent tilt and revenge trading.
 * **Macroeconomic & Volatility Shield**: Live feeds track VIX panic spikes ($VIX \ge 30.0$) and schedule-aware high-impact economic news (CPI, NFP, FOMC) with a cascading multi-source fallback (Finnhub API $\rightarrow$ ForexFactory XML $\rightarrow$ Yahoo/Investing).
-* **Dual Broker Execution Layer**: Abstracted broker contract supporting both production REST trading with **IG Europe** (featuring automatic session token rotation and asynchronous order confirmation polling) and an offline, zero-network **MockBroker** for simulation and backtesting.
+* **Dual Broker Execution Layer**: Abstracted broker contract supporting both production REST trading with **Live REST Broker** (featuring automatic session token rotation and asynchronous order confirmation polling) and an offline, zero-network **MockBroker** for simulation and backtesting.
 * **Real-Time Streamlit Command Center**: Full-featured interactive GUI providing live account telemetry, hardware resource monitoring (CPU, RAM, GPU), dynamic session scheduling, and IPC-based bot control (`START`, `PAUSE`, `STOP`).
 
 ---
@@ -162,18 +162,18 @@ The broker integration layer is abstracted in `src/interfaces/`:
                  ┌───────────────┴───────────────┐
                  ▼                               ▼
        ┌───────────────────┐           ┌───────────────────┐
-       │     IGClient      │           │    MockBroker     │
-       │ (IG REST Gateway) │           │(In-Memory Testing)│
+       │     LiveBrokerClient      │           │    MockBroker     │
+       │ (Live REST Gateway) │           │(In-Memory Testing)│
        └───────────────────┘           └───────────────────┘
 ```
 
 * **`BrokerInterface`** (`src/interfaces/broker_interface.py`):
   Standard contract defining `get_account_balance()`, `get_current_price()`, `execute_trade()`, `place_pending_order()`, `get_open_positions()`, and `close_position()`.
-* **`IGClient`** (`src/interfaces/ig_client.py`):
-  Production adapter for IG Europe REST API (Demo & Live environments). Includes:
+* **`LiveBrokerClient`** (`src/interfaces/ig_client.py`):
+  Production adapter for Live REST Broker REST API (Demo & Live environments). Includes:
   * Automatic session renewal handling HTTP 401/403 status codes by regenerating `CST` and `X-SECURITY-TOKEN` headers.
   * Asynchronous order confirmation polling (`confirms/{dealReference}`) to retrieve definitive ticket IDs.
-  * Normalization and flattening of nested IG position and market payload objects into uniform schemas.
+  * Normalization and flattening of nested Broker position and market payload objects into uniform schemas.
 * **`MockBroker`** (`src/interfaces/broker_interface.py`):
   In-memory simulated broker tracking balances and positions with zero external dependencies, ideal for automated testing and CI/CD pipelines.
 
@@ -207,7 +207,7 @@ The broker integration layer is abstracted in `src/interfaces/`:
 ├── src/
 │   ├── agents/                  # LangGraph agent nodes (risk, trend, LLM brain, journal)
 │   ├── backtest/                # Historical backtesting engine
-│   ├── interfaces/              # Broker adapters (IGClient, MockBroker, MT5Client)
+│   ├── interfaces/              # Broker adapters (LiveBrokerClient, MockBroker, MT5Client)
 │   ├── tools/                   # Math calculators, news fetcher, technical analysis
 │   ├── ui/                      # Streamlit interactive dashboard
 │   ├── utils/                   # Notification and sync utilities
@@ -229,7 +229,7 @@ The broker integration layer is abstracted in `src/interfaces/`:
 ### Prerequisites
 * Python 3.10 or higher
 * (Optional) [Ollama](https://ollama.com/) if running local open-source LLMs (e.g. `llama3`, `mistral`)
-* (Optional) An IG Markets Demo or Live account for broker connectivity
+* (Optional) An Live Trading Demo or Live account for broker connectivity
 
 ### Installation
 
@@ -270,11 +270,11 @@ The broker integration layer is abstracted in `src/interfaces/`:
    USE_LOCAL_MODEL=true
 
    # Broker Configuration
-   IG_USERNAME=your_ig_username
-   IG_PASSWORD=your_ig_password
-   IG_API_KEY=your_ig_api_key
-   IG_ACCOUNT_ID=your_ig_account_id
-   IG_ENVIRONMENT=demo
+   BROKER_USERNAME=your_BROKER_USERNAME
+   BROKER_PASSWORD=your_BROKER_PASSWORD
+   BROKER_API_KEY=your_BROKER_API_KEY
+   BROKER_ACCOUNT_ID=your_BROKER_ACCOUNT_ID
+   BROKER_ENVIRONMENT=demo
    USE_MOCK_BROKER=true
 
    # Risk Limits

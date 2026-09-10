@@ -10,7 +10,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.config import load_project_env, is_mock_broker  # noqa: E402
 from src.agents.llm_gestione_posizione import node_llm_gestione_posizione  # noqa: E402
 from src.graph import create_graph, TradingState  # noqa: E402
-from src.interfaces.ig_client import IGClient  # noqa: E402
+from src.interfaces.live_broker import LiveBrokerClient  # noqa: E402
 from src.utils.notifications import send_notification  # noqa: E402
 from src.utils.journal_sync import sync_journal, get_daily_metrics  # noqa: E402
 
@@ -221,19 +221,19 @@ def run_live_loop():
             continue
 
         if broker is None:
-            print("Inizializzazione IGClient...")
+            print("Inizializzazione LiveBrokerClient...")
             init_success = False
             for attempt in range(5):
                 try:
-                    broker = IGClient()
+                    broker = LiveBrokerClient()
                     init_success = True
                     break
                 except Exception as e:
-                    print(f"[{now_str}] Tentativo {attempt+1}/5 di inizializzazione IGClient fallito: {e}")
+                    print(f"[{now_str}] Tentativo {attempt+1}/5 di inizializzazione LiveBrokerClient fallito: {e}")
                     if attempt < 4:
                         time.sleep(5)
             if not init_success:
-                print(f"[{now_str}] Warning: Tutte le 5 prove di inizializzazione di IGClient sono fallite. Riprovo nel prossimo ciclo.")
+                print(f"[{now_str}] Warning: Tutte le 5 prove di inizializzazione di LiveBrokerClient sono fallite. Riprovo nel prossimo ciclo.")
                 time.sleep(1800)
                 continue
 

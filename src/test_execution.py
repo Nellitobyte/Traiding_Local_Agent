@@ -1,6 +1,6 @@
 """
 Test singolo e pulito per verificare se il bot può ora piazzare ordini.
-Usa l'IGClient corretto con currencyCode=EUR e _method=DELETE per le chiusure.
+Usa l'LiveBrokerClient corretto con currencyCode=EUR e _method=DELETE per le chiusure.
 """
 import os
 import sys
@@ -10,7 +10,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.config import load_project_env
 load_project_env()
 
-from src.interfaces.ig_client import IGClient
+from src.interfaces.live_broker import LiveBrokerClient
 
 
 def main():
@@ -19,7 +19,7 @@ def main():
         print("[AVVISO] Credenziali IG non configurate in configs/.env. Esecuzione saltata.")
         return
 
-    client = IGClient()
+    client = LiveBrokerClient()
 
     balance = client.get_account_balance()
     print(f"Saldo: {balance} EUR")
