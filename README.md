@@ -215,7 +215,6 @@ The broker integration layer is abstracted in `src/interfaces/`:
 │   ├── graph.py                 # Core LangGraph StateGraph pipeline definition
 │   ├── live_runner.py           # Real-time multi-asset market scanning loop
 │   └── main.py                  # Single evaluation cycle dry-run entrypoint
-├── tests/                       # Unit, integration, and mock test suite
 ├── .gitignore                   # Standard Python gitignore
 ├── requirements.txt             # Project dependencies
 ├── TradingAgent.vbs             # Windows background desktop launcher
@@ -229,7 +228,7 @@ The broker integration layer is abstracted in `src/interfaces/`:
 ### Prerequisites
 * Python 3.10 or higher
 * (Optional) [Ollama](https://ollama.com/) if running local open-source LLMs (e.g. `llama3`, `mistral`)
-* (Optional) An Live Trading Demo or Live account for broker connectivity
+* (Optional) A Live Trading Demo or Live account for broker connectivity
 
 ### Installation
 
@@ -270,10 +269,10 @@ The broker integration layer is abstracted in `src/interfaces/`:
    USE_LOCAL_MODEL=true
 
    # Broker Configuration
-   BROKER_USERNAME=your_BROKER_USERNAME
-   BROKER_PASSWORD=your_BROKER_PASSWORD
-   BROKER_API_KEY=your_BROKER_API_KEY
-   BROKER_ACCOUNT_ID=your_BROKER_ACCOUNT_ID
+   BROKER_USERNAME=your_broker_username
+   BROKER_PASSWORD=your_broker_password
+   BROKER_API_KEY=your_broker_api_key
+   BROKER_ACCOUNT_ID=your_broker_account_id
    BROKER_ENVIRONMENT=demo
    USE_MOCK_BROKER=true
 
@@ -322,18 +321,6 @@ python src/backtest/engine.py
 ---
 
 ## Verification & Quality Assurance
-
-### Running Automated Tests
-Run the comprehensive test suite with pytest:
-
-```bash
-pytest -v
-```
-
-Or using Python's built-in `unittest`:
-```bash
-python -m unittest discover -s tests -p "test_*.py"
-```
 
 ### Code Style Compliance
 Verify PEP 8 compliance across the codebase:
