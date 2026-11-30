@@ -1,56 +1,37 @@
-# Project: Trading Agent Reorganization & Verification
+# Project: Multi-Agent Algorithmic Trading System (`traiding_agent`)
 
 ## Architecture
-- **Source Code**: Located under `src/`. Uses a LangGraph state graph (`graph.py`) to execute a multi-agent trading evaluation pipeline:
-  - `AgenteInterne` (`src/agents/agente_interne.py`): Evaluates internal account metrics (drawdown, active positions count).
-  - `AgenteEsterne` (`src/agents/agente_esterne.py`): Evaluates external market filters (VIX level, high-impact news).
-  - `AgenteTrend` (`src/agents/agente_trend_journal.py`): Checks trends, historical alignment, and manages journal file writing.
-  - `LLMDecisionale` (`src/agents/llm_decisionale.py`): Integrates with ChatGoogleGenerativeAI/ChatOllama to compute entry actions, SL, TP, and sizing.
-- **Interfaces**:
-  - `BrokerInterface` (`src/interfaces/broker_interface.py`): Common interface for brokers.
-  - `IGClient`, `MT5Client` (`src/interfaces/`): Concrete broker adapters.
-- **Tools**:
-  - `gestione_matematica.py` (`src/tools/`): Size and risk management calculators.
-
-## Code Layout
-- `src/`: Core Python source code files.
-- `docs/`: All trading plan and architecture markdown documentation.
-- `configs/`: Configuration templates and environment variables.
-- `data/`: In-memory and CSV files, including `trading_journal.csv` and `mock_history.csv`.
-- `tests/`: Automated unit and integration tests (pytest).
-
-## Milestones
-| # | Name | Scope | Dependencies | Status |
-|---|------|-------|-------------|--------|
-| 1 | R2: File Reorganization | Restructure codebase, move docs to `docs/` and configs to `configs/`, fix paths | None | DONE |
-| 2 | R1: IG API Verification & Alignment | Verify IG API connections, credentials configuration, and integration correctness with the LangGraph pipeline. Ensure linter passes. | M1 | DONE |
-| 3 | R3: Mocked & Demo Testing | Write pytest unit and integration tests with mocked/demo IG API and LLM interfaces, verifying graph execution without crashes. | M2 | DONE |
-| 4 | R4: Documentation | Create comprehensive `README.md` in root with Description, How it Works, and Usage | M3 | DONE |
-| 5 | IG Price Format & API Investigation (R1) | Investigate point-based vs pip-based prices for IG, EPIC configurations, and 403 Forbidden errors | M4 | DONE |
-| 6 | Mathematical Adaptation & Rate Limit Handling (R2, R3) | Implement Stop Loss, Take Profit scaling, correct mappings, and exception catcher for LLM rate limits | M5 | DONE |
-| 7 | Verification & Testing (Acceptance Criteria) | Verify pipeline liveness, rate limits, correctness, lint compliance, and forensic integrity | M6 | DONE |
-| 8 | Investigation & Plan Formulation | Investigate currency pricing errors on IG Demo API market orders across all configured EPICs | M7 | DONE |
-| 9 | Fix Implementation & Verification Script | Apply currency resolution fix and build/verify execution script | M8 | DONE |
-| 10| Verification & Forensic Auditing | Verify client, run automated execution tests, run linter and forensic audits | M9 | DONE |
-| 11| Dynamic SL/TP and Trading Controls Investigation | Investigate dynamic SL/TP proposed by LLM, multiple trade prevention, cutoff hours, and continuous scanning | M10 | DONE |
-| 12| Operational Logic Implementation & Test Suite | Implement controls, update tests | M11 | DONE |
-| 13| Verification, Review, and Forensic Auditing | Review and run forensic audits on the controls | M12 | DONE |
-| 14| Exploration & Investigation of VIX, Finnhub, and Caching Setup | Investigate yfinance VIX fetching, Finnhub API integration, JSON caching, and Streamlit execution | M13 | DONE |
-| 15| Daemon Implementation & Code Integration | Implement news_fetcher.py daemon, update live_runner.py, agente_esterne.py, and dashboard.py | M14 | DONE |
-| 16| Verification, Review, and Forensic Auditing | Validate news_fetcher daemon functionality, integration, and run forensic audits | M15 | DONE |
-
+- **Orchestration (`src/graph.py`)**: Conditional LangGraph `StateGraph` propagating a JSON-serializable `TradingState`. Runtime dependencies (`broker`, `db`) are injected via `RunnableConfig["configurable"]`.
+- **Models (`src/models/assets.py`)**: Immutable `AssetSpec` catalog covering 17 instruments across Forex (`EUR/USD`, `GBP/USD`, `USD/JPY`, `USD/CHF`, `AUD/USD`), Equity Indices (`S&P 500`, `NASDAQ 100`, `DOW JONES`, `GERMANY 40`, `FRANCE 40`, `UK 100`, `JAPAN 225`, `EU STOCKS 50`), and Commodities (`GOLD`, `SILVER`, `US CRUDE`, `BRENT CRUDE`).
+- **Storage (`src/storage/db.py`)**: Unified `DatabaseManager` using SQLite in `WAL` mode (`data/trading_agent.db`) for `bot_control`, `market_cache`, `paper_account`, `paper_positions`, `trades`, and `notifications`, with on-demand CSV export.
+- **Agents (`src/agents/`)**:
+  - `AgenteInterne` (`agente_interne.py`): Account-level risk/behavioral circuit breakers (daily drawdown, overall drawdown, consecutive losses, max open positions, time cutoff respecting `h24_mode`).
+  - `AgenteEsterne` (`agente_esterne.py`): VIX panic/dampener filters, ±30 min high-impact news filter, and structured macro headline formatting.
+  - `AgenteTrend` (`agente_trend_journal.py`): D1 EMA50 bias, closed-bar H4 structure, ADX(14), and RSI(14) validation.
+  - `LLMDecisionale` (`llm_decisionale.py`): Strict `Literal` Pydantic output (`Gemini` / `Ollama` / `rule_based` fallback) + deterministic multi-asset math override (`gestione_matematica.py`).
+  - `LLMGestionePosizione` (`llm_gestione_posizione.py`): Active open-position protection (`HOLD` / `CLOSE` / `UPDATE` SL-TP), always reachable even when new entries are blocked.
+  - `AgenteEsecutore` (`agente_esecuzione.py`) & `AgenteJournal` (`agente_trend_journal.py`): Broker execution and SQLite audit logging.
+- **Interfaces (`src/interfaces/`)**:
+  - `BrokerInterface`, `PaperBroker` (alias `MockBroker`) with intrabar `evaluate_bar()` simulation, and optional `LiveBrokerClient` (requires explicit `BROKER_BASE_URL`).
+- **Backtesting (`src/backtest/engine.py`)**: Bar-by-bar zero-lookahead `BacktestEngine` outputting `BacktestReport` KPIs.
+- **UI (`src/ui/dashboard.py`)**: Streamlit Command Center using `@st.fragment(run_every="3s")` and interactive backtest runner.
 
 ## Interface Contracts
-### Agent State Schema
+### `TradingState` Schema (`src/graph.py`)
 ```python
-class AgentState(TypedDict):
-    balance: float
-    daily_drawdown_pct: float
-    active_positions_count: int
-    vix_level: float
-    market_news: list
-    symbol: str
-    decision: dict  # {'action': 'BUY'/'SELL'/'HOLD', 'size': float, 'sl': float, 'tp': float, 'reasoning': str}
-    internal_blocked: bool
-    external_blocked: bool
+class TradingState(TypedDict, total=False):
+    current_date: str
+    current_symbol: str
+    h24_mode: bool
+    market_data: Dict[str, Any]
+    external_data: Dict[str, Any]
+    account_state: Dict[str, Any]
+    position_data: Optional[Dict[str, Any]]
+    internal_analysis: Dict[str, Any]
+    external_analysis: Dict[str, Any]
+    trend_analysis: Dict[str, Any]
+    llm_decision: Dict[str, Any]
+    position_decision: Dict[str, Any]
+    execution_result: Dict[str, Any]
+    journal_entry: str
 ```

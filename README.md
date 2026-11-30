@@ -1,348 +1,187 @@
 # Multi-Agent Algorithmic Trading System
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![CI](https://github.com/Nellitobyte/Traiding_Local_Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Nellitobyte/Traiding_Local_Agent/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![LangGraph](https://img.shields.io/badge/orchestration-LangGraph-orange.svg)](https://github.com/langchain-ai/langgraph)
 [![Streamlit](https://img.shields.io/badge/GUI-Streamlit-red.svg)](https://streamlit.io/)
-[![Code Style: PEP 8](https://img.shields.io/badge/code%20style-PEP%208-green.svg)](https://peps.python.org/pep-0008/)
+[![SQLite WAL](https://img.shields.io/badge/storage-SQLite%20WAL-003B57.svg)](https://www.sqlite.org/wal.html)
+[![Ruff](https://img.shields.io/badge/code%20style-Ruff-purple.svg)](https://docs.astral.sh/ruff/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-An enterprise-grade, modular, multi-agent algorithmic trading system engineered for disciplined capital preservation, automated trade evaluation, and rule-based market execution across Forex, stock indices, and commodities.
+A modular, multi-agent algorithmic trading system engineered for disciplined capital preservation, automated trade evaluation, and deterministic risk-based execution across **Forex**, **Equity Indices**, and **Commodities**.
 
-Built with **LangGraph**, the system models the complete decision lifecycle as a deterministic, stateful directed acyclic graph (DAG). The architecture strictly decouples peripheral risk, behavioral, and macroeconomic validations from the central reasoning engine, eliminating emotional bias, preventing revenge trading, and enforcing mathematical risk management on every order.
-
----
-
-## Executive Summary & Engineering Highlights
-
-* **Stateful Graph Orchestration**: Built upon **LangGraph** `StateGraph`, propagating a unified typed `TradingState` across specialized peripheral and core decision nodes.
-* **Deterministic Risk Layer**: Fully separates LLM qualitative pattern recognition from monetary calculations. Position sizing, stop-loss / take-profit levels, and minimum risk-to-reward ($R:R \ge 2.0$) thresholds are enforced strictly via deterministic Python mathematical formulas.
-* **Psychological & Behavioral Circuit Breakers**: Built-in emotional controls halt operations after consecutive daily losses or severe drawdowns to prevent tilt and revenge trading.
-* **Macroeconomic & Volatility Shield**: Live feeds track VIX panic spikes ($VIX \ge 30.0$) and schedule-aware high-impact economic news (CPI, NFP, FOMC) with a cascading multi-source fallback (Finnhub API $\rightarrow$ ForexFactory XML $\rightarrow$ Yahoo/Investing).
-* **Dual Broker Execution Layer**: Abstracted broker contract supporting both production REST trading with **Live REST Broker** (featuring automatic session token rotation and asynchronous order confirmation polling) and an offline, zero-network **MockBroker** for simulation and backtesting.
-* **Real-Time Streamlit Command Center**: Full-featured interactive GUI providing live account telemetry, hardware resource monitoring (CPU, RAM, GPU), dynamic session scheduling, and IPC-based bot control (`START`, `PAUSE`, `STOP`).
+Built with **LangGraph** as a true conditional Directed Acyclic Graph (DAG) and backed by **SQLite WAL** persistence, the system runs **out-of-the-box in Zero-Config Paper Trading & Historical OHLC Backtest mode**—no external broker credentials required—while supporting local **Ollama** models, **Google Gemini**, or a deterministic quantitative policy fallback (`rule_based`).
 
 ---
 
-## Architecture & Workflow
+## Key Engineering Highlights
 
-The pipeline executes a peripheral-to-core evaluation flow before committing any order to market:
+* **Conditional LangGraph DAG (`src/graph.py`)**: Uses `add_conditional_edges` for immediate short-circuit exits on risk/macro/trend blocks and separates runtime dependencies (`BrokerInterface`, `DatabaseManager`) via `RunnableConfig` so `TradingState` remains 100% JSON-serializable.
+* **Unified Multi-Asset Risk Engine (`src/models/assets.py`, `src/tools/gestione_matematica.py`)**: Typed `AssetSpec` catalog covering **17 instruments** (5 Forex pairs, 8 Equity Indices, 4 Commodities) with native price-unit ATR sizing, leverage caps, and strict enforcement of Risk-to-Reward ($R:R \ge 2.0$).
+* **Closed-Bar Technical Pipeline (`src/tools/technical_analysis.py`)**: Vectorized 2-call `yfinance` batch ingestion with 4-hour (`4h`) OHLCV resampling on **closed bars only**, computing `EMA50 D1`, `EMA20 H4`, `ADX(14)`, `RSI(14)`, and `ATR(14)`.
+* **Real Macro Context (`src/tools/news_fetcher.py`)**: Multi-source calendar & headline aggregator (Finnhub $\rightarrow$ ForexFactory XML with `America/New_York` DST $\rightarrow$ Investing RSS) feeding real headlines and VIX levels to the LLM agents.
+* **ACID SQLite WAL Persistence (`src/storage/db.py`)**: Replaces concurrent JSON/CSV polling with a single WAL-mode SQLite database (`data/trading_agent.db`) shared safely across the Streamlit Command Center, Live Scanner, and News Daemon, plus one-click CSV export.
+* **Zero-Lookahead OHLC Backtester (`src/backtest/engine.py`)**: Simulates bar-by-bar entries, spreads, conservative intrabar SL/TP hits, and trailing stop ratchets, outputting institutional metrics (*Win Rate*, *Profit Factor*, *Expectancy in R*, *Max Drawdown %*, *Sharpe Ratio*).
+* **Modern Streamlit Command Center (`src/ui/dashboard.py`)**: Uses native `@st.fragment(run_every="3s")` for flicker-free live telemetry, an interactive **Backtest Strategia** tab, and non-blocking system diagnostics (`psutil`, optional `nvidia-ml-py`).
+
+---
+
+## Conditional Architecture (`TradingState` + `RunnableConfig`)
 
 ```
-                      [Market & Account Data Input]
-                                    │
-                                    ▼
-                        ┌───────────────────────┐
-                        │     AgenteInterne     │ ──► Drawdown & Position Limits Check
-                        └───────────┬───────────┘
-                                    │ (Passed)
-                                    ▼
-                        ┌───────────────────────┐
-                        │     AgenteEsterne     │ ──► VIX Panic & High-Impact News Filter
-                        └───────────┬───────────┘
-                                    │ (Passed)
-                                    ▼
-                        ┌───────────────────────┐
-                        │      AgenteTrend      │ ──► D1 EMA50 Trend & H4 Setup Alignment
-                        └───────────┬───────────┘
-                                    │ (Aligned)
-                                    ▼
-                        ┌───────────────────────┐
-                        │  LLMGestionePosizione │ ──► Active Trade Shielding & Emergency Exit
-                        └───────────┬───────────┘
-                                    │
-                                    ▼
-                        ┌───────────────────────┐
-                        │     LLMDecisionale    │ ──► Structured LLM Signal + Deterministic Math
-                        └───────────┬───────────┘
-                                    │ (R:R >= 2.0 & Valid)
-                                    ▼
-                        ┌───────────────────────┐
-                        │     AgenteJournal     │ ──► CSV Journal Audit Trail & Registry
-                        └───────────┬───────────┘
-                                    │
-                                    ▼
-                                  [END]
-```
-
-### Shared State Schema (`TradingState`)
-
-Nodes communicate by reading and updating a centralized state object:
-```python
-class TradingState(TypedDict):
-    current_date: str            # ISO date or timestamp of evaluation
-    current_symbol: str          # Asset symbol (e.g. 'EUR/USD', 'S&P 500')
-    market_data: dict            # Bid/Ask quotes, D1 EMA50, H4 structure setup
-    external_data: dict          # Current VIX level, news calendar events
-    account_state: dict          # Equity, balance, active positions, daily drawdown
-    internal_analysis: dict      # Output flags from AgenteInterne
-    external_analysis: dict      # Output flags from AgenteEsterne
-    trend_analysis: dict         # Output flags from AgenteTrend
-    llm_decision: dict           # Action (BUY/SELL/HOLD), sizing, absolute SL/TP
-    journal_entry: str           # Status confirmation message
+                    [TradingState + RunnableConfig(broker, db)]
+                                        │
+                                        ▼
+                            ┌───────────────────────┐   Blocked (new entry)
+                            │     AgenteInterne     │ ──────────────────────► [END]
+                            └───────────┬───────────┘
+                                        │
+                                        ▼
+                            ┌───────────────────────┐   Blocked (new entry)
+                            │     AgenteEsterne     │ ──────────────────────► [END]
+                            └───────────┬───────────┘
+                                        │
+                      ┌─────────────────┴─────────────────┐
+           (Active Position)                     (New Evaluation)
+                      ▼                                   ▼
+         ┌────────────────────────┐          ┌───────────────────────┐  Invalid
+         │  LLMGestionePosizione  │          │      AgenteTrend      │ ────────► [END]
+         └────────────┬───────────┘          └───────────┬───────────┘
+                      │ (CLOSE/UPDATE)                   │ (Valid)
+                      │                                  ▼
+                      │                      ┌───────────────────────┐   HOLD
+                      │                      │     LLMDecisionale    │ ────────► [END]
+                      │                      └───────────┬───────────┘
+                      │                                  │ (BUY/SELL)
+                      └─────────────────┬────────────────┘
+                                        ▼
+                            ┌───────────────────────┐
+                            │    AgenteEsecutore    │
+                            └───────────┬───────────┘
+                                        ▼
+                            ┌───────────────────────┐
+                            │     AgenteJournal     │ ──► SQLite WAL (+ CSV) ──► [END]
+                            └───────────────────────┘
 ```
 
 ---
 
-## Pipeline Nodes & Agents
+## Supported Multi-Asset Catalog (`src/models/assets.py`)
 
-### 1. `AgenteInterne` (Risk & Behavioral Sentinel)
-* **File**: `src/agents/agente_interne.py`
-* **Objective**: Guard trading capital against reckless sizing and psychological burnout.
-* **Rules Enforced**:
-  * **Max Active Positions**: Configurable ceiling via `MAX_OPEN_POSITIONS` (default: **5**, evaluated as `positions_count >= max_open_pos`).
-  * **Daily Drawdown Limit**: Halts trading if daily drawdown reaches or exceeds **5.0%** (`MAX_DAILY_DRAWDOWN_PCT`, default: `5.0`).
-  * **Overall Drawdown Limit**: Emergency circuit breaker if overall drawdown reaches **30.0%** (`overall_drawdown_pct >= 30.0`).
-  * **Revenge Trading Circuit Breaker**: Disables trading for the day if the account records consecutive losses reaching `MAX_CONSECUTIVE_LOSSES` (default: **4**).
-  * **Pre-emptive Risk Scaling**: If overall drawdown reaches **15.0%** (below the 30% hard stop), an `overall_drawdown_warning` flag is raised to scale down subsequent position risk from 1.5% to 1.0%.
-
-### 2. `AgenteEsterne` (Macroeconomic & Volatility Shield)
-* **File**: `src/agents/agente_esterne.py`
-* **Objective**: Prevent entering low-liquidity whipsaws or high-volatility spikes.
-* **Rules Enforced**:
-  * **VIX Panic Gate**: Completely blocks trading if the CBOE Volatility Index reaches or exceeds **30.0** (`vix_level >= 30.0`).
-  * **S&P 500 Exposure Dampener**: If VIX is elevated (**25.0 to 30.0**), S&P 500 sizing is reduced by 50% (`vix_size_multiplier = 0.5`). Other assets trade normally.
-  * **High-Impact News Quarantine**: Halts trading within a **30-minute window** before or after scheduled high-impact events (NFP, CPI, FOMC, Rate Decisions).
-  * **Resilient News Daemon**: The background worker (`src/tools/news_fetcher.py`) utilizes a multi-source fallback hierarchy: Finnhub API $\rightarrow$ ForexFactory RSS/XML $\rightarrow$ Yahoo/Investing scraping.
-  * **Weekend Trading Freeze**: Automatically blocks evaluations between **Friday 23:00 and Sunday 23:00 UTC**, with continuous 24/7 exceptions for cryptocurrency assets (e.g. `BITCOIN`).
-
-### 3. `AgenteTrend` (Technical Structure & Trend Alignment)
-* **File**: `src/agents/agente_trend_journal.py`
-* **Objective**: Ensure all trade candidates follow higher-timeframe directional bias.
-* **Rules Enforced**:
-  * **Daily Trend Bias (D1 EMA 50)**:
-    * `BULLISH`: Price above Daily EMA 50.
-    * `BEARISH`: Price below Daily EMA 50.
-  * **4-Hour (H4) Execution Setup**: Validates price action patterns against the D1 trend:
-    * Bullish setup: `PULLBACK_PINBAR_BULL` or momentum `STRONG_TREND_BULL` (ADX $\ge$ 25, Volume > SMA20).
-    * Bearish setup: `PULLBACK_PINBAR_BEAR` or momentum `STRONG_TREND_BEAR` (ADX $\ge$ 25, Volume > SMA20).
-  * Fast-rejects any market state that lacks structural confirmation.
-
-### 4. `LLMGestionePosizione` (Active Risk Manager)
-* **File**: `src/agents/llm_gestione_posizione.py`
-* **Objective**: Continuously monitor and protect active market exposures.
-* **Rules Enforced**:
-  * **Dynamic ATR Trailing / Shielding**: Detects orphan positions without stops and calculates ATR-based Stop Loss and Take Profit levels via broker API PUT updates.
-  * **Emergency Exit**: Triggers an immediate market CLOSE if an open position experiences substantial adverse movement aligned with a higher-timeframe trend reversal.
-  * **Profit Running**: Maintains active winning trades when trend momentum remains intact.
-
-### 5. `LLMDecisionale` (Core Reasoning & Deterministic Mathematics)
-* **File**: `src/agents/llm_decisionale.py`
-* **Objective**: Combine deep reasoning with mathematical rigor.
-* **Rules Enforced**:
-  * **Pre-Check Bypass (Fast-Return)**: If preceding risk agents indicate a block or invalid technical setup, the node bypasses LLM invocation immediately, returning `HOLD` to conserve API tokens and compute latency.
-  * **Structured LLM Signal**: Queries LLM (`Gemini-2.5-Pro` or local `Ollama` models) using LangChain's structured output format to obtain direction and candidate setups.
-  * **Deterministic Mathematical Override** (`src/tools/gestione_matematica.py`):
-    1. **Monetary Risk Sizing**: Allocates **1.5% of equity** (or **1.0%** if drawdown warning is active).
-    2. **Asset-Specific Sizing**:
-       * *Forex*: Lot-size calculation $\text{Size} = \frac{\text{Risk EUR}}{\text{SL Distance} \times \text{Pip Value (9.0)}}$, rounded to 2 decimal places.
-       * *Indices / Commodities*: Unit sizing $\text{Size} = \frac{\text{Risk EUR}}{\text{SL Distance}}$, rounded to 4 decimal places.
-       * *Volatility Multiplier*: Multiplied by `vix_size_multiplier` when applicable.
-    3. **Stop Loss & Take Profit Price Calculation**:
-       * Long: $\text{SL} = \text{Ask} - (\text{SL Distance} \times \text{Pip Size})$, $\text{TP} = \text{Ask} + (\text{TP Distance} \times \text{Pip Size})$.
-       * Short: $\text{SL} = \text{Bid} + (\text{SL Distance} \times \text{Pip Size})$, $\text{TP} = \text{Bid} - (\text{TP Distance} \times \text{Pip Size})$.
-       * Forex pip size is automatically set to `0.01` for JPY crosses and `0.0001` for standard currency pairs.
-    4. **Hard Risk-to-Reward ($R:R$) Gate**: Enforces $R:R = \frac{\text{TP Distance}}{\text{SL Distance}} \ge 2.0$. Any setup falling below $2.0$ is strictly vetoed and reset to `HOLD`.
-
-### 6. `AgenteJournal` (Audit Trail & Trade Journaling)
-* **File**: `src/agents/agente_trend_journal.py`
-* **Objective**: Provide an immutable audit log for post-trade statistical analysis.
-* **Format**: Generates a unique UUID hash and records timestamps, asset, direction, strategy setup, risk EUR, lot size, entry price, SL, TP, emotional state, and LLM rationale into `data/trading_journal.csv`.
+| Category | Instruments | Sizing Unit |
+| :--- | :--- | :--- |
+| **Forex (5)** | `EUR/USD`, `GBP/USD`, `USD/JPY`, `USD/CHF`, `AUD/USD` | Standard / Micro Lots (`0.01`) |
+| **Indices (8)** | `S&P 500`, `NASDAQ 100`, `DOW JONES`, `GERMANY 40`, `FRANCE 40`, `UK 100`, `JAPAN 225`, `EU STOCKS 50` | CFD Contracts (`0.1`) |
+| **Commodities (4)** | `GOLD`, `SILVER`, `US CRUDE`, `BRENT CRUDE` | CFD Contracts (`0.1`) |
 
 ---
 
-## Broker Interfaces & Abstraction Layer
+## Getting Started (Zero-Config)
 
-The broker integration layer is abstracted in `src/interfaces/`:
-
+### 1. Clone & Create Virtual Environment
+```bash
+git clone https://github.com/Nellitobyte/Traiding_Local_Agent.git
+cd Traiding_Local_Agent
+python -m venv .venv
 ```
-                    ┌─────────────────────────┐
-                    │     BrokerInterface     │ (Abstract Base Class)
-                    └────────────┬────────────┘
-                                 │
-                 ┌───────────────┴───────────────┐
-                 ▼                               ▼
-       ┌───────────────────┐           ┌───────────────────┐
-       │     LiveBrokerClient      │           │    MockBroker     │
-       │ (Live REST Gateway) │           │(In-Memory Testing)│
-       └───────────────────┘           └───────────────────┘
-```
+Activate the environment:
+* **Windows (PowerShell)**: `.\.venv\Scripts\Activate.ps1`
+* **Linux / macOS**: `source .venv/bin/activate`
 
-* **`BrokerInterface`** (`src/interfaces/broker_interface.py`):
-  Standard contract defining `get_account_balance()`, `get_current_price()`, `execute_trade()`, `place_pending_order()`, `get_open_positions()`, and `close_position()`.
-* **`LiveBrokerClient`** (`src/interfaces/live_broker.py`):
-  Production adapter for Live REST Broker REST API (Demo & Live environments). Includes:
-  * Automatic session renewal handling HTTP 401/403 status codes by regenerating `CST` and `X-SECURITY-TOKEN` headers.
-  * Asynchronous order confirmation polling (`confirms/{dealReference}`) to retrieve definitive ticket IDs.
-  * Normalization and flattening of nested Broker position and market payload objects into uniform schemas.
-* **`MockBroker`** (`src/interfaces/broker_interface.py`):
-  In-memory simulated broker tracking balances and positions with zero external dependencies, ideal for automated testing and CI/CD pipelines.
-
----
-
-## Repository Structure
-
-```
-.
-├── configs/
-│   └── .env.example             # Template for API keys, broker, and model settings
-├── data/
-│   ├── historical_data/         # Historical tick/bar datasets (.gitkeep)
-│   ├── backtest_journal.csv     # Backtest execution audit log template
-│   ├── bot_control.json         # IPC process control bridge
-│   ├── bot_log.txt              # Live execution runtime log template
-│   ├── market_cache.json        # Macroeconomic and technical indicators cache
-│   ├── mock_history.csv         # Simulation price feed template
-│   ├── news_fetcher.log         # Background news fetcher log template
-│   ├── notifications.json       # System alerts and notifications store
-│   └── trading_journal.csv      # Live trade journal template
-├── docs/
-│   ├── base/                    # Core trading rules, formulas, and guidelines
-│   ├── 1_Risk_and_Money_Management.md
-│   ├── 2_Gestione_Operativa_e_Strategica.md
-│   ├── 3_Gestione_Statistica_e_Monitoraggio.md
-│   ├── 4_Gestione_Emotiva_e_Comportamentale.md
-│   ├── 5_Gestione_Amministrativa_e_Infrastrutturale.md
-│   ├── 6_Gestione_Ambiente_Esterno_e_Macroeconomia.md
-│   └── internal_logic.md        # Detailed internal design specifications
-├── src/
-│   ├── agents/                  # LangGraph agent nodes (risk, trend, LLM brain, journal)
-│   ├── backtest/                # Historical backtesting engine
-│   ├── interfaces/              # Broker adapters (LiveBrokerClient, MockBroker, MT5Client)
-│   ├── tools/                   # Math calculators, news fetcher, technical analysis
-│   ├── ui/                      # Streamlit interactive dashboard
-│   ├── utils/                   # Notification and sync utilities
-│   ├── config.py                # Environment configuration loader
-│   ├── graph.py                 # Core LangGraph StateGraph pipeline definition
-│   ├── live_runner.py           # Real-time multi-asset market scanning loop
-│   └── main.py                  # Single evaluation cycle dry-run entrypoint
-├── .gitignore                   # Standard Python gitignore
-├── requirements.txt             # Project dependencies
-├── TradingAgent.vbs             # Windows background desktop launcher
-└── README.md                    # Project documentation
+### 2. Install Dependencies
+```bash
+pip install --upgrade pip
+pip install -e ".[dev]"
+# Or via requirements.txt:
+pip install -r requirements.txt
 ```
 
----
-
-## Getting Started
-
-### Prerequisites
-* Python 3.10 or higher
-* (Optional) [Ollama](https://ollama.com/) if running local open-source LLMs (e.g. `llama3`, `mistral`)
-* (Optional) A Live Trading Demo or Live account for broker connectivity
-
-### Installation
-
-1. **Clone the repository**:
-   ```bash
-   git clone <REPO_URL>
-   cd traiding_agent
-   ```
-
-2. **Create and activate a virtual environment**:
-   * Windows:
-     ```powershell
-     python -m venv .venv
-     .\.venv\Scripts\Activate.ps1
-     ```
-   * Linux / macOS:
-     ```bash
-     python3 -m venv .venv
-     source .venv/bin/activate
-     ```
-
-3. **Install dependencies**:
-   ```bash
-   pip install --upgrade pip
-   pip install -r requirements.txt
-   ```
-
-4. **Configure environment variables**:
-   Copy the example template to create your `.env` file:
-   ```bash
-   cp configs/.env.example configs/.env
-   ```
-   Open `configs/.env` and specify your credentials:
-   ```env
-   # LLM Model Configuration
-   GEMINI_API_KEY=your_gemini_api_key_here
-   OLLAMA_BASE_URL=http://localhost:11434
-   USE_LOCAL_MODEL=true
-
-   # Broker Configuration
-   BROKER_USERNAME=your_broker_username
-   BROKER_PASSWORD=your_broker_password
-   BROKER_API_KEY=your_broker_api_key
-   BROKER_ACCOUNT_ID=your_broker_account_id
-   BROKER_ENVIRONMENT=demo
-   USE_MOCK_BROKER=true
-
-   # Risk Limits
-   MAX_OPEN_POSITIONS=5
-   MAX_CONSECUTIVE_LOSSES=4
-   MAX_DAILY_DRAWDOWN_PCT=5.0
-
-   # News API (Optional)
-   FINNHUB_API_KEY=your_finnhub_api_key
-   ```
+### 3. (Optional) Configure `.env`
+No configuration is required for Paper Trading or Backtesting. To enable **Google Gemini**, **Ollama**, **Finnhub**, or an external **REST Broker**:
+```bash
+cp configs/.env.example configs/.env
+```
+Key variables in `configs/.env`:
+* `BROKER_MODE=paper` (`paper` by default; `rest` requires `BROKER_BASE_URL` and API credentials)
+* `LLM_PROVIDER=auto` (`auto` tries Gemini $\rightarrow$ local Ollama $\rightarrow$ deterministic `rule_based` fallback)
 
 ---
 
 ## Execution Modes
 
-### 1. Interactive GUI Dashboard (Streamlit)
-Launch the real-time Command Center to monitor account balance, equity curve, hardware usage, and system logs:
-
+### 1. Streamlit Command Center
 ```bash
 streamlit run src/ui/dashboard.py
 ```
-*On Windows, you can also launch the dashboard directly in the background using `TradingAgent.vbs`.*
+*(On Windows, `TradingAgent.vbs` also launches the dashboard in the background.)*
 
-### 2. Live Market Scanner Loop
-Executes continuous scanning over configured market instruments with scheduled operation windows:
-
+### 2. Historical OHLC Backtest (Offline Sample Dataset)
 ```bash
-python src/live_runner.py
+python src/backtest/engine.py
 ```
+Runs bar-by-bar across `data/sample_history.csv` (`EUR/USD`, `S&P 500`, `GOLD`), simulating intrabar SL/TP hits and trailing stops, and prints full performance KPIs plus `data/backtest_journal.csv`.
 
-### 3. Dry-Run Evaluation (Single Cycle)
-Executes a single end-to-end evaluation cycle across the LangGraph state graph using mock inputs without placing actual trades:
-
+### 3. Single-Cycle Dry Run
 ```bash
 python src/main.py
 ```
 
-### 4. Historical Backtester
-Evaluates historical bar data from `data/mock_history.csv` through the LangGraph pipeline, logging outcomes to `data/backtest_journal.csv`:
-
+### 4. Live / Paper Market Scanner
 ```bash
-python src/backtest/engine.py
+python src/live_runner.py
 ```
+Runs alongside `python src/tools/news_fetcher.py` (or both can be started/stopped directly from the Streamlit Dashboard via SQLite IPC).
 
 ---
 
 ## Verification & Quality Assurance
 
-### Code Style Compliance
-Verify PEP 8 compliance across the codebase:
-
 ```bash
-flake8 src/
+# Lint check
+ruff check src/ tests/
+
+# Run automated unit & integration tests
+pytest tests/ -v
 ```
+Every push and pull request to `main` is automatically verified by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) across Python 3.12 and 3.13.
 
 ---
 
-## Portfolio & Technical Highlights
+## Repository Structure
 
-This project demonstrates core competencies in:
-* **Production AI Engineering**: Structuring non-deterministic LLMs inside reliable, stateful graph architectures (LangGraph) with guaranteed output structures via Pydantic.
-* **Financial Risk Engineering**: Enforcing algorithmic capital preservation rules (VIX scaling, ATR-based SL/TP, $R:R$ filters, drawdown limits) where code strictly supersedes LLM suggestions.
-* **Fault-Tolerant Systems**: Multi-source fallback data ingestion, automatic session re-authentication, IPC file-lock collision handling, and headless background workers.
-* **Full-Stack Python Development**: Modern async/sync workflows, REST API integrations, clean OOP interfaces, and real-time Streamlit data visualization.
+```text
+.
+├── .github/workflows/ci.yml     # Automated Ruff + Pytest CI pipeline
+├── configs/.env.example         # Environment configuration template
+├── data/
+│   ├── historical_data/.gitkeep # Cached yfinance historical downloads
+│   ├── sample_history.csv       # Multi-asset H4 OHLC dataset for offline backtests
+│   ├── backtest_journal.csv     # Backtest CSV export target
+│   └── trading_journal.csv      # Live/Paper CSV export target
+├── docs/                        # Trading rules, math guides, and internal specs
+├── src/
+│   ├── agents/                  # LangGraph nodes (internal, external, trend, LLM, execution, journal)
+│   ├── backtest/engine.py       # Bar-by-bar OHLC BacktestEngine & BacktestReport
+│   ├── interfaces/              # BrokerInterface, PaperBroker, LiveBrokerClient
+│   ├── models/assets.py         # Typed AssetSpec catalog (Forex, Indices, Commodities)
+│   ├── storage/db.py            # SQLite WAL DatabaseManager
+│   ├── tools/                   # Deterministic math, vectorized TA, news/VIX daemon
+│   ├── ui/dashboard.py          # Modern Streamlit Command Center (@st.fragment)
+│   ├── utils/                   # Broker journal sync & SQLite notifications
+│   ├── config.py                # Typed AppConfig loader
+│   ├── graph.py                 # Conditional LangGraph DAG definition
+│   ├── live_runner.py           # Reactive multi-asset scanner loop
+│   └── main.py                  # Single-cycle evaluation entrypoint
+├── tests/                       # Comprehensive pytest suite
+├── pyproject.toml               # PEP 621 project metadata, Ruff & Pytest config
+├── requirements.txt             # Pinned minimum runtime dependencies
+└── README.md
+```
 
 ---
 
 ## Disclaimer & License
 
-> **Disclaimer**: This software is developed for educational, research, and portfolio demonstration purposes only. Algorithmic trading involves substantial risk of capital loss. Past performance in backtesting or paper trading is not indicative of future results. The authors assume no liability for financial losses incurred through the use of this software.
+> **Disclaimer**: This software is developed for educational, research, and portfolio demonstration purposes only. Algorithmic trading involves substantial risk of capital loss. Past performance in backtesting or paper trading is not indicative of future results.
 
 Distributed under the **MIT License**.

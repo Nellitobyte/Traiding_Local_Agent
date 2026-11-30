@@ -75,3 +75,12 @@ Desktop.ini
 
 # Temporary files
 *.tmp
+
+# SQLite & Local Runtime Data
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+data/historical_data/*.csv
+!data/historical_data/.gitkeep
+!data/sample_history.csv

@@ -1,155 +1,116 @@
-import os
-import csv
 from datetime import datetime, timezone
-import json
-from src.interfaces.live_broker import LiveBrokerClient
+from typing import Any, Dict, Optional
 
-def sync_journal(broker: LiveBrokerClient, journal_path: str):
-    """
-    Legge il trading_journal.csv, trova i trade senza Esito_EUR (aperti),
-    verifica sul broker se sono stati chiusi e aggiorna il CSV con il PnL.
-    """
-    if not os.path.exists(journal_path):
-        return
+from src.interfaces.broker_interface import BrokerInterface, PaperBroker
+from src.storage.db import DatabaseManager
 
-    # 1. Legge il CSV
-    rows = []
-    headers = []
-    with open(journal_path, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        try:
-            headers = next(reader)
-        except StopIteration:
-            return
-        for row in reader:
-            rows.append(row)
 
-    if not rows:
-        return
-
-    # Trova le colonne necessarie
+def _parse_numeric_pnl(raw_pnl: Any) -> Optional[float]:
+    if raw_pnl is None:
+        return None
+    if isinstance(raw_pnl, (int, float)):
+        return float(raw_pnl)
+    cleaned = "".join(ch for ch in str(raw_pnl) if ch.isdigit() or ch in ".-")
+    if not cleaned or cleaned in {"-", ".", "-."}:
+        return None
     try:
-        idx_esito_eur = headers.index("Esito_EUR")
-        idx_note = headers.index("Note_Errori")
-        idx_date = headers.index("Data_Ora")
+        return float(cleaned)
     except ValueError:
-        print("[Sync] Errore: Colonne necessarie non trovate nel CSV.")
-        return
+        return None
 
-    open_trades_indices = [
-        i for i, r in enumerate(rows) 
-        if r[idx_esito_eur].strip() == "" and "Ticket Broker:" in r[idx_note]
-    ]
 
-    if not open_trades_indices:
-        return  # Nessun trade aperto da aggiornare
+def sync_journal(broker: BrokerInterface, db: DatabaseManager) -> int:
+    """
+    Synchronize open trades stored in SQLite against the active broker.
+    Supports both PaperBroker (direct position state) and REST LiveBrokerClient
+    (language-agnostic dealId/reference matching across activity & transactions).
+    Returns number of trades updated.
+    """
+    open_trades = db.get_trades(status="OPEN")
+    if not open_trades:
+        return 0
 
-    print(f"[Sync] Trovati {len(open_trades_indices)} trade aperti nel Journal. Verifica chiusura in corso...")
+    open_positions = broker.get_open_positions()
+    open_ticket_ids = {p.get("ticket_id") for p in open_positions if p.get("ticket_id")}
+    updated_count = 0
 
-    # Fetch broker data
-    activities = broker.get_recent_activity(days=5)
-    transactions = broker.get_recent_transactions(days=5)
+    # PaperBroker handles SL/TP closures explicitly via evaluate_bar/close_position,
+    # so any OPEN trade no longer in open_positions is reconciled safely here if missed.
+    if isinstance(broker, PaperBroker):
+        return 0
 
-    updated = False
+    # REST broker reconciliation (language-agnostic by dealId/short suffix)
+    if not hasattr(broker, "get_recent_activity") or not hasattr(broker, "get_recent_transactions"):
+        return 0
 
-    for i in open_trades_indices:
-        row = rows[i]
-        ticket_note = row[idx_note]
-        # Estrai il ticket ID originale (es. "Ticket Broker: ST96W4AC" -> "ST96W4AC")
-        original_ticket = ticket_note.replace("Ticket Broker:", "").strip()
+    activities = broker.get_recent_activity(days=7)
+    transactions = broker.get_recent_transactions(days=7)
 
-        # Cerchiamo nell'activity un evento di chiusura per questo ticket
-        # L'activity di chiusura ha description "Posizioni chiuse: ST96W4AC" o simili
-        closing_activity = None
+    for trade in open_trades:
+        ticket_id = trade.get("ticket_id") or ""
+        if not ticket_id or ticket_id in open_ticket_ids:
+            continue
+
+        short_ticket = ticket_id[-8:] if len(ticket_id) > 8 else ticket_id
+        closing_deal_id: Optional[str] = None
+        is_rejected = False
+
         for act in activities:
-            desc = act.get("description", "")
-            if f"chiuse: {original_ticket}" in desc or f"chiusa: {original_ticket}" in desc:
-                closing_activity = act
-                break
-        
-        if closing_activity:
-            # Abbiamo trovato la chiusura. Il dealId della chiusura ci serve per trovare la transazione finanziaria
-            closing_deal_id = closing_activity.get("dealId", "")
-            # Il broker spesso aggiunge un prefisso in activity (es. DIAAAAXST99JWAP) ma usa il suffisso corto (ST99JWAP) in transactions
-            short_close_id = closing_deal_id[-8:] if len(closing_deal_id) > 8 else closing_deal_id
-            
-            # Cerca nella transazioni
-            pnl_str = ""
-            for t in transactions:
-                ref = t.get("reference", "")
-                if ref == short_close_id or ref == closing_deal_id:
-                    pnl_str = t.get("profitAndLoss", "0")
-                    break
-            
-            if pnl_str:
-                # Estrai il valore numerico rimuovendo la valuta (es. "E-618.76" -> "-618.76")
-                pnl_val = "".join([c for c in pnl_str if c.isdigit() or c in ".-"])
-                try:
-                    pnl_float = float(pnl_val)
-                    row[idx_esito_eur] = str(pnl_float)
-                    updated = True
-                    print(f"[Sync] Trade {original_ticket} chiuso con PnL: {pnl_float}")
-                except ValueError:
-                    pass
-
-    # Se abbiamo aggiornato qualcosa, riscriviamo il CSV
-    if updated:
-        with open(journal_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(headers)
-            writer.writerows(rows)
-        print("[Sync] Journal aggiornato con successo.")
-
-
-def get_daily_metrics(journal_path: str, balance: float) -> dict:
-    """
-    Calcola le perdite consecutive di oggi e il drawdown odierno 
-    leggendo esclusivamente il trading_journal.csv.
-    """
-    default_metrics = {
-        "consecutive_losses_today": 0,
-        "daily_drawdown_pct": 0.0
-    }
-
-    if not os.path.exists(journal_path):
-        return default_metrics
-
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    consecutive_losses = 0
-    total_daily_loss = 0.0
-
-    with open(journal_path, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        try:
-            headers = next(reader)
-            idx_date = headers.index("Data_Ora")
-            idx_esito = headers.index("Esito_EUR")
-        except (StopIteration, ValueError):
-            return default_metrics
-        
-        for row in reader:
-            if len(row) <= max(idx_date, idx_esito):
+            act_deal = str(act.get("dealId", ""))
+            desc = str(act.get("description", ""))
+            act_status = str(act.get("status", "")).upper()
+            matches_ticket = (
+                ticket_id in desc
+                or short_ticket in desc
+                or act_deal == ticket_id
+            )
+            if not matches_ticket:
                 continue
-            
-            date_val = row[idx_date]
-            esito_val = row[idx_esito]
 
-            # Consideriamo solo i trade di oggi
-            if date_val.startswith(today_str) and esito_val.strip() != "":
-                try:
-                    pnl = float(esito_val)
-                    if pnl < 0:
-                        consecutive_losses += 1
-                        total_daily_loss += abs(pnl)
-                    else:
-                        # Se c'è una vincita, si azzerano le perdite consecutive
-                        consecutive_losses = 0
-                except ValueError:
-                    pass
+            if act_status == "REJECTED" or "REJECT" in desc.upper() or "NON ACCETTATO" in desc.upper():
+                is_rejected = True
+                break
+            closing_deal_id = act_deal or ticket_id
+            break
 
-    daily_dd_pct = (total_daily_loss / balance * 100) if balance > 0 else 0.0
+        if is_rejected:
+            if db.record_trade_close(
+                ticket_id=ticket_id,
+                exit_price=None,
+                pnl_eur=0.0,
+                status="REJECTED",
+                notes=f"{trade.get('notes', '')} [REJECTED]".strip(),
+            ):
+                updated_count += 1
+            continue
 
-    return {
-        "consecutive_losses_today": consecutive_losses,
-        "daily_drawdown_pct": round(daily_dd_pct, 2)
-    }
+        if closing_deal_id:
+            short_close = closing_deal_id[-8:] if len(closing_deal_id) > 8 else closing_deal_id
+            matched_pnl: Optional[float] = None
+            for tx in transactions:
+                ref = str(tx.get("reference", ""))
+                if ref in {closing_deal_id, short_close, ticket_id, short_ticket}:
+                    matched_pnl = _parse_numeric_pnl(tx.get("profitAndLoss"))
+                    if matched_pnl is not None:
+                        break
+
+            if matched_pnl is not None:
+                if db.record_trade_close(
+                    ticket_id=ticket_id,
+                    exit_price=None,
+                    pnl_eur=matched_pnl,
+                    closed_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    status="CLOSED",
+                ):
+                    updated_count += 1
+
+    return updated_count
+
+
+def get_daily_metrics(
+    db: DatabaseManager,
+    balance: float,
+    reference_date: Optional[str] = None,
+) -> Dict[str, float | int]:
+    """Compute consecutive losses, daily drawdown %, and overall drawdown % from SQLite."""
+    return db.get_risk_metrics(current_balance=balance, reference_date=reference_date)

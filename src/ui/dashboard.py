@@ -1,727 +1,415 @@
 import os
-import sys
-import json
-import time
 import subprocess
-from datetime import datetime, time as dt_time
+import sys
+import time
+from datetime import datetime
+from datetime import time as dt_time
 
 import pandas as pd
 import psutil
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
 
 try:
-    import GPUtil
+    import pynvml
 except ImportError:
-    GPUtil = None
+    pynvml = None
 
-# Aggiungo src al sys.path
-BASE_PATH = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
-sys.path.append(BASE_PATH)
+BASE_PATH = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if BASE_PATH not in sys.path:
+    sys.path.append(BASE_PATH)
 
-CONTROL_FILE = os.path.join(BASE_PATH, "data", "bot_control.json")
+from src.backtest.engine import DEFAULT_SAMPLE_CSV, BacktestEngine, download_symbol_history  # noqa: E402
+from src.config import get_app_config, load_project_env  # noqa: E402
+from src.interfaces.broker_interface import PaperBroker  # noqa: E402
+from src.models.assets import ASSET_CATALOG  # noqa: E402
+from src.storage.db import DatabaseManager  # noqa: E402
+from src.utils.journal_sync import sync_journal  # noqa: E402
+
 SRC_DIR = os.path.join(BASE_PATH, "src")
+LOG_FILE = os.path.join(BASE_PATH, "data", "bot_log.txt")
+EXPORT_CSV_PATH = os.path.join(BASE_PATH, "data", "trading_journal.csv")
 
 
-def load_control():
-    if os.path.exists(CONTROL_FILE):
+def get_db() -> DatabaseManager:
+    if "db_manager" not in st.session_state:
+        load_project_env()
+        cfg = get_app_config()
+        st.session_state["db_manager"] = DatabaseManager(initial_balance=cfg.initial_paper_balance)
+    return st.session_state["db_manager"]
+
+
+def _is_script_running(script_suffix: str) -> bool:
+    for proc in psutil.process_iter(["cmdline"]):
         try:
-            with open(CONTROL_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"status": "STOPPED", "start_time": "09:00", "end_time": "12:30"}
+            cmdline = proc.info.get("cmdline") or []
+            if any(arg.endswith(script_suffix) for arg in cmdline):
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return False
 
 
-def save_control(data):
-    os.makedirs(os.path.dirname(CONTROL_FILE), exist_ok=True)
-    tmp_file = CONTROL_FILE + ".tmp"
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(data, f)
-    os.replace(tmp_file, CONTROL_FILE)
+def _start_background_workers() -> None:
+    creation_flags = 0x08000000 if os.name == "nt" else 0
+    if not _is_script_running("live_runner.py"):
+        subprocess.Popen(
+            [sys.executable, os.path.join(SRC_DIR, "live_runner.py")],
+            creationflags=creation_flags,
+        )
+    if not _is_script_running("news_fetcher.py"):
+        subprocess.Popen(
+            [sys.executable, os.path.join(SRC_DIR, "tools", "news_fetcher.py")],
+            creationflags=creation_flags,
+        )
 
 
-# Provo a importare il backtest, altrimenti lascio un mock
-try:
-    from src.backtest.engine import start_backtest  # noqa: F401
-    HAS_BACKTEST = True
-except ImportError:
-    HAS_BACKTEST = False
+def _graceful_stop_workers(db: DatabaseManager) -> None:
+    db.update_bot_control(status="STOPPED")
+    # Give interruptible_sleep (<=2s) time to shut down cleanly before fallback terminate
+    deadline = time.time() + 3.5
+    while time.time() < deadline:
+        if not _is_script_running("live_runner.py") and not _is_script_running("news_fetcher.py"):
+            return
+        time.sleep(0.3)
 
-st.set_page_config(
-    page_title="Trading Agent Dashboard",
-    layout="wide",
-    page_icon="📈"
-)
+    for proc in psutil.process_iter(["cmdline"]):
+        try:
+            cmdline = proc.info.get("cmdline") or []
+            if any(arg.endswith("live_runner.py") or arg.endswith("news_fetcher.py") for arg in cmdline):
+                proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
 
 
-def main():
-    # --- AUTO-REFRESH E CONFIG ---
-    # Ricarica la pagina automaticamente ogni 2 secondi
-    st_autorefresh(interval=2000, limit=None, key="dashboard_refresh")
-
-    st.title("📈 Trading Agent Command Center")
-
-    # --- NOTIFICHE (TOAST) ---
-    notifs_dir = os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    )
-    NOTIFICATIONS_FILE = os.path.join(
-        notifs_dir, "data", "notifications.json"
-    )
-    if os.path.exists(NOTIFICATIONS_FILE):
-        notis = []
-        read_success = False
-        for attempt in range(3):
-            try:
-                with open(NOTIFICATIONS_FILE, "r", encoding="utf-8") as f:
-                    notis = json.load(f)
-                read_success = True
-                break
-            except (PermissionError, IOError, json.JSONDecodeError):
-                if attempt < 2:
-                    time.sleep(0.1)
-                    continue
-
-        if read_success and notis:
-            unread = [n for n in notis if not n.get("read", False)]
-            if unread:
-                for n in unread:
-                    icon = "🔔"
-                    if n.get("type") == "success":
-                        icon = "✅"
-                    elif n.get("type") == "warning":
-                        icon = "⚠️"
-                    elif n.get("type") == "error":
-                        icon = "❌"
-                    st.toast(n["message"], icon=icon)
-
-                # Segna come lette
-                for n in notis:
-                    n["read"] = True
-
-                tmp_file = NOTIFICATIONS_FILE + ".tmp"
-                for attempt in range(3):
-                    try:
-                        with open(tmp_file, "w", encoding="utf-8") as f:
-                            json.dump(notis, f, indent=4)
-                        os.replace(tmp_file, NOTIFICATIONS_FILE)
-                        break
-                    except (PermissionError, IOError):
-                        if attempt < 2:
-                            time.sleep(0.1)
-                            continue
-
-    st.markdown(
-        "Dashboard operativa per il monitoraggio e il lancio "
-        "delle sessioni di trading."
-    )
-
-    # --- TOP ROW: CONTROLS ---
-    ctrl_data = load_control()
-    current_status = ctrl_data.get("status", "STOPPED")
-    start_t_str = ctrl_data.get("start_time", "09:00")
-    end_t_str = ctrl_data.get("end_time", "12:30")
-
+def _get_gpu_metric() -> tuple[str, str]:
+    if pynvml is None:
+        return "N/A", "nvidia-ml-py opzionale"
     try:
-        start_t = datetime.strptime(start_t_str, "%H:%M").time()
-        end_t = datetime.strptime(end_t_str, "%H:%M").time()
+        pynvml.nvmlInit()
+        count = pynvml.nvmlDeviceGetCount()
+        if count == 0:
+            return "N/A", "Nessuna GPU NVIDIA"
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        util = pynvml.nvmlDeviceGetUtilizationRates(handle)
+        mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        pynvml.nvmlShutdown()
+        return f"{util.gpu:.1f}%", f"{mem.used // (1024**2)} / {mem.total // (1024**2)} MB"
+    except Exception:
+        return "N/A", "Driver NVML non attivo"
+
+
+@st.fragment(run_every="3s")
+def render_live_status_and_telemetry(db: DatabaseManager) -> None:
+    # Unread toast notifications
+    for n in db.pop_unread_notifications():
+        icon = {"success": "✅", "warning": "⚠️", "error": "❌"}.get(n.get("type", "info"), "🔔")
+        st.toast(n["message"], icon=icon)
+
+    ctrl = db.get_bot_control()
+    status = ctrl["status"]
+    h24_val = ctrl["h24"]
+    try:
+        start_t = datetime.strptime(ctrl["start_time"], "%H:%M").time()
+        end_t = datetime.strptime(ctrl["end_time"], "%H:%M").time()
     except ValueError:
-        start_t = dt_time(9, 0)
-        end_t = dt_time(12, 30)
+        start_t, end_t = dt_time(9, 0), dt_time(21, 0)
 
-    st.subheader("⚙️ Controllo Bot")
+    now_time = datetime.now().time()
+    if status == "STOPPED":
+        display_status = "🔴 STOPPED"
+    elif status == "PAUSED":
+        display_status = "🟡 PAUSED"
+    elif not h24_val and now_time > end_t:
+        display_status = "🟡 RUNNING (Standby Fine Orario)"
+    elif not h24_val and now_time < start_t:
+        display_status = "🟡 RUNNING (Attesa Avvio)"
+    else:
+        display_status = "🟢 RUNNING"
 
-    time_col1, time_col2, h24_col, status_col = st.columns([1, 1, 1, 1.5])
+    if "cpu_primed" not in st.session_state:
+        psutil.cpu_percent(interval=None)
+        st.session_state["cpu_primed"] = True
 
-    h24_val = ctrl_data.get("h24", False)
+    cpu_pct = psutil.cpu_percent(interval=None)
+    ram = psutil.virtual_memory()
+    gpu_val, gpu_sub = _get_gpu_metric()
+    cache = db.get_market_cache(max_age_seconds=1800)
 
-    with h24_col:
+    c1, c2, c3, c4, c5 = st.columns([1.6, 1, 1, 1, 1])
+    c1.metric("Stato Bot", display_status, f"Modalità: {ctrl['broker_mode'].upper()}")
+    c2.metric("CPU", f"{cpu_pct:.1f}%")
+    c3.metric("RAM", f"{ram.percent:.1f}%", f"{ram.used / (1024**3):.1f}/{ram.total / (1024**3):.1f} GB")
+    c4.metric("GPU", gpu_val, gpu_sub)
+    c5.metric(
+        "VIX Cache",
+        f"{cache['vix']:.2f}",
+        "News High-Impact!" if cache["high_impact_news_soon"] else ("Cache Stale" if cache["is_stale"] else "Macro OK"),
+    )
+
+
+@st.fragment(run_every="3s")
+def render_live_positions_and_logs(db: DatabaseManager, broker_mode: str) -> None:
+    col_pos, col_log = st.columns([1.2, 1])
+    with col_pos:
+        st.markdown("#### 📋 Posizioni Aperte")
+        if broker_mode == "paper":
+            positions = db.get_paper_positions()
+        else:
+            positions = st.session_state.get("rest_positions", [])
+
+        if positions:
+            rows = [
+                {
+                    "Ticket": p.get("ticket_id"),
+                    "Asset": p.get("symbol"),
+                    "Dir": "BUY" if p.get("is_long") else "SELL",
+                    "Size": p.get("size"),
+                    "Entry": p.get("entry_price"),
+                    "Current": p.get("current_price"),
+                    "SL": p.get("sl"),
+                    "TP": p.get("tp"),
+                }
+                for p in positions
+            ]
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        else:
+            st.info("Nessuna posizione attualmente aperta.")
+
+    with col_log:
+        st.markdown("#### 🖥️ Terminale AI Live")
+        if os.path.exists(LOG_FILE):
+            try:
+                with open(LOG_FILE, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                st.code("".join(lines[-40:]) or "Log vuoto.", language="text")
+            except Exception as exc:
+                st.error(f"Errore lettura log: {exc}")
+        else:
+            st.info("Log non ancora generato (avvia il bot per vedere l'output live).")
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Trading Agent Command Center",
+        layout="wide",
+        page_icon="📈",
+    )
+    db = get_db()
+    cfg = get_app_config()
+
+    st.title("📈 Multi-Agent Trading Command Center")
+    st.caption("LangGraph Conditional DAG • SQLite WAL Persistence • Zero-Config Paper & OHLC Backtester")
+
+    # --- LIVE STATUS & HARDWARE ---
+    render_live_status_and_telemetry(db)
+    st.divider()
+
+    # --- BOT CONTROLS ---
+    ctrl = db.get_bot_control()
+    try:
+        start_t = datetime.strptime(ctrl["start_time"], "%H:%M").time()
+        end_t = datetime.strptime(ctrl["end_time"], "%H:%M").time()
+    except ValueError:
+        start_t, end_t = dt_time(9, 0), dt_time(21, 0)
+
+    c_start, c_end, c_h24, c_b1, c_b2, c_b3, c_b4 = st.columns([1, 1, 0.9, 1, 0.9, 0.9, 1.1])
+    with c_h24:
         st.write("")
-        st.write("")
-        new_h24 = st.checkbox("Trading H24", value=h24_val)
+        new_h24 = st.checkbox("Trading H24", value=ctrl["h24"])
+    with c_start:
+        new_start = st.time_input("Ora Inizio", value=start_t, disabled=new_h24)
+    with c_end:
+        new_end = st.time_input("Ora Fine", value=end_t, disabled=new_h24)
 
-    with time_col1:
-        new_start = st.time_input("Ora di Inizio", value=start_t, disabled=new_h24)
-    with time_col2:
-        new_end = st.time_input("Ora di Fine", value=end_t, disabled=new_h24)
-
-    # Update JSON se gli orari o h24 cambiano
     new_start_str = new_start.strftime("%H:%M")
     new_end_str = new_end.strftime("%H:%M")
-    if new_start_str != start_t_str or new_end_str != end_t_str or new_h24 != h24_val:
-        ctrl_data["start_time"] = new_start_str
-        ctrl_data["end_time"] = new_end_str
-        ctrl_data["h24"] = new_h24
-        save_control(ctrl_data)
+    if new_start_str != ctrl["start_time"] or new_end_str != ctrl["end_time"] or new_h24 != ctrl["h24"]:
+        db.update_bot_control(start_time=new_start_str, end_time=new_end_str, h24=new_h24)
         st.rerun()
 
-    with status_col:
-        now_time = datetime.now().time()
-        display_status = current_status
-        
-        if current_status == "STOPPED":
-            status_color = "🔴"
-        elif current_status == "PAUSED":
-            status_color = "🟡"
-        else:
-            if not h24_val and now_time > end_t:
-                status_color = "🟡"
-                display_status = "RUNNING (Standby Fine Orario)"
-            elif not h24_val and now_time < start_t:
-                status_color = "🟡"
-                display_status = "RUNNING (Attesa Avvio)"
-            else:
-                status_color = "🟢"
-                
-        st.metric("Stato Attuale", f"{status_color} {display_status}")
+    with c_b1:
+        st.write("")
+        if st.button("▶️ Avvia", width="stretch", type="primary", disabled=(ctrl["status"] == "RUNNING")):
+            db.update_bot_control(status="RUNNING", broker_mode=cfg.broker_mode)
+            _start_background_workers()
+            st.rerun()
 
-    # Pulsanti
-    btn_col1, btn_col2, btn_col3, btn_col4, btn_col5 = st.columns(
-        [1, 1, 1, 1.5, 1.5]
-    )
+    with c_b2:
+        st.write("")
+        if st.button("⏸️ Pausa", width="stretch", disabled=(ctrl["status"] != "RUNNING")):
+            db.update_bot_control(status="PAUSED")
+            st.rerun()
 
-    with btn_col1:
-        if st.button(
-            "▶️ Avvia Trading", 
-            use_container_width=True, 
-            type="primary",
-            disabled=(current_status == "RUNNING")
-        ):
-            ctrl_data["status"] = "RUNNING"
-            save_control(ctrl_data)
-            # Controllo se i processi sono già in esecuzione per evitare
-            # doppioni
-            live_runner_running = False
-            news_fetcher_running = False
-            for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-                try:
-                    cmdline = proc.info.get('cmdline')
-                    if cmdline:
-                        for arg in cmdline:
-                            if arg.endswith("live_runner.py"):
-                                live_runner_running = True
-                            if (arg.endswith("news_fetcher.py")
-                                    and not arg.endswith(
-                                        "test_news_fetcher.py"
-                                    )):
-                                news_fetcher_running = True
-                except (psutil.NoSuchProcess, psutil.AccessDenied,
-                        psutil.ZombieProcess):
-                    pass
+    with c_b3:
+        st.write("")
+        if st.button("⏹️ Stop", width="stretch", disabled=(ctrl["status"] == "STOPPED")):
+            _graceful_stop_workers(db)
+            st.rerun()
 
-            creation_flags = 0x08000000 if os.name == 'nt' else 0
-
-            # Avvia in background live_runner.py se non sta già girando
-            if not live_runner_running:
-                script_path = os.path.join(SRC_DIR, "live_runner.py")
-                subprocess.Popen(
-                    [sys.executable, script_path],
-                    creationflags=creation_flags
-                )
-
-            # Avvia in background news_fetcher.py se non sta già girando
-            if not news_fetcher_running:
-                news_fetcher_path = os.path.join(
-                    SRC_DIR, "tools", "news_fetcher.py"
-                )
-                subprocess.Popen(
-                    [sys.executable, news_fetcher_path],
-                    creationflags=creation_flags
-                )
-
-    with btn_col2:
-        if st.button("⏸️ Pausa", use_container_width=True):
-            ctrl_data["status"] = "PAUSED"
-            save_control(ctrl_data)
-
-    with btn_col3:
-        if st.button("⏹️ Stop", use_container_width=True):
-            ctrl_data["status"] = "STOPPED"
-            save_control(ctrl_data)
-            # Uccide fisicamente i processi (e i loro figli) per uno Stop immediato
-            for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
-                try:
-                    cmdline = proc.info.get('cmdline')
-                    if cmdline:
-                        for arg in cmdline:
-                            if arg.endswith("live_runner.py") or (arg.endswith("news_fetcher.py") and not arg.endswith("test_news_fetcher.py")):
-                                # Uccidi prima i processi figli
-                                for child in proc.children(recursive=True):
-                                    try:
-                                        child.kill()
-                                    except psutil.NoSuchProcess:
-                                        pass
-                                proc.kill()
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                    pass
-
-    with btn_col4:
-        if st.button("🔄 Sincronizza Broker", use_container_width=True):
+    with c_b4:
+        st.write("")
+        if st.button("🔄 Sync Broker", width="stretch"):
             with st.spinner("Sincronizzazione..."):
                 try:
-                    from src.config import load_project_env
-                    import importlib
-                    if "src.interfaces.live_broker" in sys.modules:
-                        importlib.reload(
-                            sys.modules["src.interfaces.live_broker"]
-                        )
-                    from src.interfaces.live_broker import LiveBrokerClient
+                    if cfg.broker_mode == "rest" and cfg.broker_base_url:
+                        from src.interfaces.live_broker import LiveBrokerClient
 
-                    load_project_env()
-                    # Forza nuova istanza per metodi aggiornati
-                    client = LiveBrokerClient()
-                    st.session_state["live_broker"] = client
-                    csv_path_sync = os.path.join(
-                        BASE_PATH, "data", "trading_journal.csv"
-                    )
-
-                    if os.path.exists(csv_path_sync):
-                        df_sync = pd.read_csv(csv_path_sync)
-                        if "Esito_EUR" in df_sync.columns:
-                            open_mask = df_sync["Esito_EUR"].isna()
-                            if open_mask.any():
-                                open_positions = client.get_open_positions()
-                                open_tickets = [
-                                    p.get("ticket_id") for p in open_positions
-                                ]
-                                transactions = client.get_recent_transactions(
-                                    days=7
-                                )
-                                activities = client.get_recent_activity(days=7)
-
-                                updated = 0
-                                for idx, row in df_sync[open_mask].iterrows():
-                                    note = str(row.get("Note_Errori", ""))
-                                    ticket_broker = None
-                                    if "Ticket Broker:" in note:
-                                        parts = note.split("Ticket Broker: ")
-                                        if len(parts) > 1:
-                                            ticket_broker = parts[1].strip()
-
-                                    if ticket_broker:
-                                        if ticket_broker in open_tickets:
-                                            continue
-
-                                        short_t = (
-                                            ticket_broker.split("X")[-1]
-                                            if "X" in ticket_broker
-                                            else ticket_broker
-                                        )
-                                        chiusura_deal_id = None
-                                        is_rejected = False
-                                        for act in activities:
-                                            desc = str(act.get(
-                                                "description", ""
-                                            ))
-                                            if short_t in desc:
-                                                if "Posizioni chiuse" in desc:
-                                                    chiusura_deal_id = act.get(
-                                                        "dealId"
-                                                    )
-                                                    break
-                                                elif ("Non accettato" in desc
-                                                      or "Rejected" in desc):
-                                                    is_rejected = True
-                                                    break
-
-                                        if is_rejected:
-                                            df_sync.at[idx, "Esito_EUR"] = 0.0
-                                            df_sync.at[idx, "Esito_R"] = 0.0
-                                            df_sync.at[
-                                                idx, "Note_Errori"
-                                            ] = str(
-                                                row.get("Note_Errori", "")
-                                            ) + " (REJECTED)"
-                                            updated += 1
-                                        elif chiusura_deal_id:
-                                            short_chiusura = (
-                                                chiusura_deal_id.split("X")[-1]
-                                                if "X" in chiusura_deal_id
-                                                else chiusura_deal_id
-                                            )
-                                            for tx in transactions:
-                                                ref = tx.get("reference", "")
-                                                if (ref == chiusura_deal_id
-                                                        or ref ==
-                                                        short_chiusura):
-                                                    pnl = tx.get(
-                                                        "profitAndLoss", "E0"
-                                                    ).replace("E", "")
-                                                    try:
-                                                        df_sync.at[
-                                                            idx, "Esito_EUR"
-                                                        ] = float(pnl)
-                                                        df_sync.at[
-                                                            idx, "Esito_R"
-                                                        ] = 0.0
-                                                        updated += 1
-                                                    except Exception:
-                                                        pass
-                                                    break
-                                if updated > 0:
-                                    df_sync.to_csv(csv_path_sync, index=False)
-                                    st.success(
-                                        f"Aggiornati {updated} trade chiusi!"
-                                    )
-                                else:
-                                    st.info("Nessun trade chiuso rilevato.")
-                            else:
-                                st.info("Nessun trade aperto nel database.")
-                except Exception as e:
-                    st.error(f"Errore sincronizzazione: {e}")
-
-    with btn_col5:
-        btn_style = (
-            "display: inline-block; padding: 0.5em 1em; color: white; "
-            "background-color: #1f77b4; text-decoration: none; "
-            "border-radius: 4px; text-align: center; width: 100%;"
-        )
-        st.markdown(
-            f'<a href="https://broker.com" target="_blank" '
-            f'style="{btn_style}">🌐 Apri Broker</a>',
-            unsafe_allow_html=True
-        )
+                        client = LiveBrokerClient()
+                        updated = sync_journal(client, db)
+                        st.session_state["rest_positions"] = client.get_open_positions()
+                    else:
+                        paper = PaperBroker(initial_balance=cfg.initial_paper_balance, db=db)
+                        updated = sync_journal(paper, db)
+                    st.success(f"Sincronizzazione completata ({updated} trade aggiornati).")
+                except Exception as exc:
+                    st.error(f"Errore sincronizzazione: {exc}")
 
     st.divider()
 
-    # --- ROW 2: SYSTEM HARDWARE ---
-    st.subheader("🖥️ Diagnostica di Sistema")
-    sys_col1, sys_col2, sys_col3 = st.columns(3)
-
-    cpu_percent = psutil.cpu_percent(interval=0.5)
-    ram = psutil.virtual_memory()
-
-    sys_col1.metric("CPU Usage", f"{cpu_percent}%")
-    sys_col2.metric(
-        "RAM Usage",
-        f"{ram.percent}%",
-        f"{ram.used / (1024**3):.1f} / {ram.total / (1024**3):.1f} GB"
+    # --- MAIN TABS ---
+    tab_perf, tab_markets, tab_backtest, tab_journal = st.tabs(
+        [
+            "📈 Equity & Performance",
+            "📋 Posizioni & Mercati",
+            "🧪 Backtest Strategia",
+            "📓 Trading Journal & Log",
+        ]
     )
 
-    if GPUtil:
-        gpus = GPUtil.getGPUs()
-        if gpus:
-            gpu = gpus[0]
-            sys_col3.metric(
-                "GPU Usage",
-                f"{gpu.load * 100:.1f}%",
-                f"{gpu.memoryUsed}MB / {gpu.memoryTotal}MB"
-            )
+    trades = db.get_trades(limit=5000)
+    paper_acc = db.get_paper_account()
+    current_balance = paper_acc["balance"]
+    initial_capital = paper_acc["initial_balance"]
+
+    with tab_perf:
+        df_trades = pd.DataFrame(trades)
+        closed_df = (
+            df_trades[(df_trades["status"] == "CLOSED") & (df_trades["pnl_eur"].notna())].copy()
+            if not df_trades.empty
+            else pd.DataFrame()
+        )
+
+        total_trades = len(closed_df)
+        if total_trades > 0:
+            wins = closed_df[closed_df["pnl_eur"] > 0]["pnl_eur"]
+            losses = closed_df[closed_df["pnl_eur"] < 0]["pnl_eur"]
+            win_count = len(wins)
+            loss_count = len(losses)
+            win_rate = (win_count / total_trades) * 100.0
+            gross_win = float(wins.sum()) if win_count > 0 else 0.0
+            gross_loss = abs(float(losses.sum())) if loss_count > 0 else 0.0
+            profit_factor = (gross_win / gross_loss) if gross_loss > 0 else gross_win
+            exp_r = float(closed_df["pnl_r"].fillna(0.0).mean())
+            net_pnl = float(closed_df["pnl_eur"].sum())
         else:
-            sys_col3.metric("GPU Usage", "N/A", "Nessuna GPU rilevata")
-    else:
-        sys_col3.metric("GPU Usage", "N/A", "GPUtil non installato")
+            win_count = loss_count = 0
+            win_rate = profit_factor = exp_r = net_pnl = 0.0
 
-    st.divider()
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Saldo Paper (EUR)", f"€ {current_balance:,.2f}", f"{(net_pnl / initial_capital * 100):+.2f}%")
+        k2.metric("Trade Chiusi", f"{total_trades}", f"{win_count} V | {loss_count} P")
+        k3.metric("Win Rate", f"{win_rate:.1f}%")
+        k4.metric("Profit Factor", f"{profit_factor:.2f}")
+        k5.metric("Expectancy Media", f"{exp_r:+.2f} R")
 
-    # --- ROW 3: EQUITY CURVE E STATISTICHE ---
-    st.subheader("📊 Andamento Patrimonio e Statistiche")
-    csv_path = os.path.join(BASE_PATH, "data", "trading_journal.csv")
-
-    tab_chart, tab_stats = st.tabs(
-        ["📈 Grafico Patrimonio", "🔢 Statistiche Dettagliate"]
-    )
-
-    if os.path.exists(csv_path):
-        df = pd.read_csv(csv_path)
-
-        # Copia per tabella prima di riempire i NaN con 0
-        raw_df = df.copy()
-        if "Data_Ora" in raw_df.columns:
-            raw_df["Data_Ora"] = pd.to_datetime(
-                raw_df["Data_Ora"], format="mixed", errors='coerce'
-            )
-            raw_df = raw_df.dropna(subset=["Data_Ora"]).sort_values(
-                "Data_Ora", ascending=False
-            )
-
-        # Usiamo solo i dati reali in Esito_EUR per il grafico
-        if "Esito_EUR" not in df.columns:
-            df["Esito_EUR"] = 0.0
-
-        df["Esito_EUR"] = df["Esito_EUR"].fillna(0)
-
-        if "Data_Ora" in df.columns:
-            df["Data_Ora"] = pd.to_datetime(df["Data_Ora"], format="mixed", errors='coerce')
+        if total_trades > 0:
+            closed_df["Timestamp"] = pd.to_datetime(closed_df["closed_at"].fillna(closed_df["opened_at"]), errors="coerce")
+            closed_df = closed_df.dropna(subset=["Timestamp"]).sort_values("Timestamp")
+            closed_df["Equity"] = initial_capital + closed_df["pnl_eur"].cumsum()
+            st.line_chart(closed_df.set_index("Timestamp")["Equity"], width="stretch")
         else:
-            df["Data_Ora"] = pd.date_range(
-                start="2026-01-01", periods=len(df), freq="D"
+            st.info("Nessun trade chiuso registrato nel database Live/Paper. Prova il Backtester nella tab '🧪 Backtest Strategia'!")
+
+    with tab_markets:
+        render_live_positions_and_logs(db, cfg.broker_mode)
+        st.divider()
+        st.markdown("#### 🌐 Snapshot Indicatori Multi-Asset (Cache SQLite)")
+        cache = db.get_market_cache(max_age_seconds=86400)
+        ind_map = cache.get("indicators") or {}
+        if ind_map:
+            ind_rows = [
+                {
+                    "Simbolo": sym,
+                    "Bid": vals.get("bid"),
+                    "Ask": vals.get("ask"),
+                    "EMA50 D1": vals.get("d1_ema50"),
+                    "Dist %": vals.get("ema50_distance_pct"),
+                    "ADX(14)": vals.get("adx_14"),
+                    "RSI(14)": vals.get("rsi_14"),
+                    "ATR": vals.get("atr_price"),
+                    "Struttura H4": vals.get("h4_structure"),
+                }
+                for sym, vals in ind_map.items()
+            ]
+            st.dataframe(pd.DataFrame(ind_rows), width="stretch", hide_index=True)
+        else:
+            st.info("Nessun dato di mercato in cache. Avvia il bot o esegui `src/tools/news_fetcher.py`.")
+
+    with tab_backtest:
+        st.markdown("### 🧪 Motore di Backtesting Storico OHLC")
+        bc1, bc2, bc3, bc4 = st.columns([1.3, 1.2, 1, 1])
+        with bc1:
+            source_mode = st.selectbox(
+                "Sorgente Dati",
+                ["Dataset Sample Offline (Multi-Asset)", "Download Storico Live (yfinance)"],
             )
+        with bc2:
+            symbol_choices = (
+                ["ALL", "EUR/USD", "S&P 500", "GOLD"]
+                if source_mode.startswith("Dataset")
+                else list(ASSET_CATALOG.keys())
+            )
+            chosen_symbol = st.selectbox("Simbolo", symbol_choices)
+        with bc3:
+            bt_capital = st.number_input("Capitale Iniziale (€)", min_value=500.0, value=10000.0, step=500.0)
+        with bc4:
+            st.write("")
+            run_bt = st.button("🚀 Esegui Backtest", width="stretch", type="primary")
 
-        df = df.dropna(subset=["Data_Ora"]).sort_values("Data_Ora")
-
-        # --- RECUPERO SALDO E CAPITALE INIZIALE ---
-        import time
-        current_balance = 10000.0
-        if "live_broker" in st.session_state and st.session_state.get("has_broker"):
-            client = st.session_state["live_broker"]
-            last_time = st.session_state.get("last_balance_time", 0)
-            if time.time() - last_time > 60:
+        if run_bt:
+            with st.spinner("Simulazione OHLC bar-by-bar su LangGraph..."):
                 try:
-                    st.session_state["cached_balance"] = client.get_account_balance()
-                    st.session_state["last_balance_time"] = time.time()
-                except:
-                    pass
-            current_balance = st.session_state.get("cached_balance", 10000.0)
+                    engine = BacktestEngine(initial_balance=bt_capital, use_rule_based_llm=True)
+                    if source_mode.startswith("Dataset"):
+                        report = engine.run_csv(DEFAULT_SAMPLE_CSV, symbol_filter=chosen_symbol)
+                    else:
+                        hist_df = download_symbol_history(chosen_symbol, period="60d")
+                        report = engine.run_dataframe(hist_df, symbol_filter=chosen_symbol)
+                    st.session_state["last_backtest_report"] = report
+                except Exception as exc:
+                    st.error(f"Errore durante il backtest: {exc}")
 
-        total_pnl = df["Esito_EUR"].sum()
-        initial_capital = current_balance - total_pnl
-        # ------------------------------------------
+        report = st.session_state.get("last_backtest_report")
+        if report is not None:
+            r1, r2, r3, r4, r5, r6 = st.columns(6)
+            r1.metric("Capitale Finale", f"€ {report.final_balance:,.2f}", f"{report.return_pct:+.2f}%")
+            r2.metric("Trade Chiusi", f"{report.total_trades}", f"{report.winning_trades}V / {report.losing_trades}P")
+            r3.metric("Win Rate", f"{report.win_rate_pct:.1f}%")
+            r4.metric("Profit Factor", f"{report.profit_factor:.2f}")
+            r5.metric("Max Drawdown", f"{report.max_drawdown_pct:.2f}%")
+            r6.metric("Sharpe / Exp.", f"{report.sharpe_ratio:.2f}", f"{report.expectancy_r:+.2f} R")
 
-        if not df.empty:
-            df["Patrimonio_Cumulato"] = initial_capital + df["Esito_EUR"].cumsum()
+            if report.equity_curve:
+                eq_df = pd.DataFrame(report.equity_curve)
+                eq_df["Step"] = range(len(eq_df))
+                st.line_chart(eq_df.set_index("Step")["Equity"], width="stretch")
 
-            with tab_chart:
-                # Controlli UI
-                col_scale, col_range = st.columns([1, 3])
-                with col_scale:
-                    scala = st.selectbox(
-                        "Scala Temporale",
-                        ["Giorni", "Settimane", "Mesi", "Anni"],
-                        index=0
-                    )
+            if report.trades:
+                st.dataframe(pd.DataFrame(report.trades), width="stretch", hide_index=True)
 
-                with col_range:
-                    min_date = df["Data_Ora"].min().date()
-                    max_date = df["Data_Ora"].max().date()
+    with tab_journal:
+        jc1, jc2 = st.columns([4, 1])
+        with jc1:
+            st.markdown("### 📓 Registro Completo Operazioni (SQLite WAL)")
+        with jc2:
+            if st.button("📥 Esporta CSV", width="stretch"):
+                out_path = db.export_trades_to_csv(EXPORT_CSV_PATH)
+                st.success(f"Esportato in {os.path.relpath(out_path, BASE_PATH)}")
 
-                    if min_date == max_date:
-                        max_date = min_date + pd.Timedelta(days=1)
-
-                    date_range = st.slider(
-                        "Periodo di Visualizzazione",
-                        min_value=min_date,
-                        max_value=max_date,
-                        value=(min_date, max_date),
-                        format="YYYY-MM-DD"
-                    )
-
-                mask = (
-                    (df["Data_Ora"].dt.date >= date_range[0])
-                    & (df["Data_Ora"].dt.date <= date_range[1])
-                )
-                filtered_df = df.loc[mask].copy()
-
-                if not filtered_df.empty:
-                    filtered_df.set_index("Data_Ora", inplace=True)
-
-                    resample_rule = "D"
-                    if scala == "Settimane":
-                        resample_rule = "W"
-                    elif scala == "Mesi":
-                        resample_rule = "ME"
-                    elif scala == "Anni":
-                        resample_rule = "YE"
-
-                    # Raggruppa i dati prendendo l'ultimo valore del periodo
-                    resampled_df = (
-                        filtered_df["Patrimonio_Cumulato"]
-                        .resample(resample_rule)
-                        .last()
-                        .dropna()
-                    )
-
-                    st.line_chart(resampled_df, use_container_width=True)
-                else:
-                    st.warning("Nessun dato nel periodo selezionato.")
-
-            with tab_stats:
-                st.markdown("### Statistiche Globali")
-
-                # Statistiche SOLO sui trade chiusi (non NaN)
-                if "Esito_EUR" in raw_df.columns:
-                    closed_trades_df = (
-                        raw_df.dropna(subset=["Esito_EUR"]).copy()
-                    )
-                else:
-                    closed_trades_df = pd.DataFrame()
-
-                total_trades = len(closed_trades_df)
-
-                if not closed_trades_df.empty:
-                    win_trades = len(
-                        closed_trades_df[closed_trades_df["Esito_EUR"] > 0]
-                    )
-                    loss_trades = len(
-                        closed_trades_df[closed_trades_df["Esito_EUR"] < 0]
-                    )
-                    even_trades = len(
-                        closed_trades_df[closed_trades_df["Esito_EUR"] == 0]
-                    )
-                    total_profit = closed_trades_df["Esito_EUR"].sum()
-                    avg_win = (
-                        closed_trades_df[closed_trades_df["Esito_EUR"] > 0]
-                        ["Esito_EUR"].mean() if win_trades > 0 else 0.0
-                    )
-                    avg_loss = (
-                        closed_trades_df[closed_trades_df["Esito_EUR"] < 0]
-                        ["Esito_EUR"].mean() if loss_trades > 0 else 0.0
-                    )
-                else:
-                    win_trades = loss_trades = even_trades = 0
-                    total_profit = avg_win = avg_loss = 0.0
-
-                win_rate = (
-                    (win_trades / total_trades * 100)
-                    if total_trades > 0 else 0.0
-                )
-                profit_percent = (total_profit / initial_capital * 100) if initial_capital > 0 else 0.0
-
-                stat_col1, stat_col2, stat_col3 = st.columns(3)
-
-                stat_col1.metric(
-                    "Capitale Attuale (EUR)",
-                    f"€ {current_balance:,.2f}",
-                    f"{profit_percent:+.2f}% vs Inizio"
-                )
-                stat_col2.metric(
-                    "Trade Chiusi",
-                    f"{total_trades}",
-                    f"{win_trades} V | {loss_trades} P | {even_trades} N",
-                    delta_color="off"
-                )
-                stat_col3.metric(
-                    "Win Rate",
-                    f"{win_rate:.1f}%",
-                    f"{win_rate - 50:+.1f}% vs Coin Flip"
-                )
-
-                st.divider()
-                stat_col4, stat_col5, stat_col6 = st.columns(3)
-
-                stat_col4.metric(
-                    "Media Profitto (Trade Vinti)",
-                    f"€ {avg_win:,.2f}",
-                    f"+{avg_win:,.2f} €"
-                )
-                stat_col5.metric(
-                    "Media Perdita (Trade Persi)",
-                    f"€ {avg_loss:,.2f}",
-                    f"{avg_loss:,.2f} €",
-                    delta_color="inverse"
-                )
-
-                rr_ratio = (
-                    abs(avg_win / avg_loss) if avg_loss != 0 else 0.0
-                )
-                stat_col6.metric(
-                    "Risk/Reward (RR) Reale",
-                    f"1 : {rr_ratio:.2f}",
-                    "Leva effettiva",
-                    delta_color="off"
-                )
-
+        if trades:
+            st.dataframe(pd.DataFrame(trades), width="stretch", hide_index=True)
         else:
-            with tab_chart:
-                st.info("Dati insufficienti per tracciare il grafico.")
-            with tab_stats:
-                st.info("Dati insufficienti per calcolare statistiche.")
-    else:
-        st.warning(
-            "Nessun file trading_journal.csv trovato nella cartella data/"
-        )
-
-    st.divider()
-
-    # --- ROW 4: DATA TABLES ---
-    tab1, tab2 = st.tabs(["📋 Posizioni Attive", "📓 Trading Journal"])
-
-    with tab1:
-        st.markdown("### Posizioni Attive sul Broker")
-        has_client = "live_broker" in st.session_state
-        has_method = (
-            has_client
-            and hasattr(
-                st.session_state["live_broker"], "get_recent_transactions"
-            )
-        )
-        if not has_client or not has_method:
-            try:
-                import importlib
-                if "src.interfaces.live_broker" in sys.modules:
-                    importlib.reload(
-                        sys.modules["src.interfaces.live_broker"]
-                    )
-                from src.interfaces.live_broker import LiveBrokerClient
-                from src.config import load_project_env
-                load_project_env()
-                st.session_state["live_broker"] = LiveBrokerClient()
-                st.session_state["has_broker"] = True
-            except Exception as e:
-                st.session_state["has_broker"] = False
-                st.error(f"Errore connessione broker: {e}")
-
-        if st.session_state.get("has_broker"):
-            try:
-                positions = st.session_state["live_broker"].get_open_positions()
-                if positions:
-                    pos_list = []
-                    for p in positions:
-                        pos_list.append({
-                            "Ticket ID": p.get("ticket_id"),
-                            "Asset": p.get("symbol"),
-                            "Direzione": (
-                                "BUY" if p.get("is_long") else "SELL"
-                            ),
-                            "Size": p.get("size"),
-                            "Entry Price": p.get("entry_price"),
-                            "Stop Loss": p.get("sl"),
-                            "Take Profit": p.get("tp")
-                        })
-                    st.dataframe(
-                        pd.DataFrame(pos_list), use_container_width=True
-                    )
-                else:
-                    st.info(
-                        "Nessuna posizione attualmente aperta sul broker."
-                    )
-            except Exception as e:
-                st.error(f"Impossibile recuperare le posizioni: {e}")
-        else:
-            st.warning("Client Broker non disponibile.")
-
-    with tab2:
-        if os.path.exists(csv_path):
-            display_df = raw_df.copy()
-            if "Data_Ora" in display_df.columns:
-                # Rimuoviamo gli "00:00:00" fittizi per i vecchi record
-                display_df["Data_Ora"] = (
-                    display_df["Data_Ora"]
-                    .dt.strftime("%Y-%m-%d %H:%M:%S")
-                    .str.replace(" 00:00:00", "")
-                )
-
-            # Evitiamo di mostrare 0.0, None o NaN se non c'è esito
-            for col in ["Esito_EUR", "Esito_R"]:
-                if col in display_df.columns:
-                    display_df[col] = (
-                        display_df[col]
-                        .astype(str)
-                        .replace('nan', '')
-                        .replace('None', '')
-                    )
-
-            st.dataframe(display_df, use_container_width=True)
-        else:
-            st.write("Nessun dato del journal disponibile.")
-
-    st.divider()
-    st.subheader("🖥️ Terminale AI Live")
-    log_file_path = os.path.join(BASE_PATH, "data", "bot_log.txt")
-    if os.path.exists(log_file_path):
-        try:
-            with open(log_file_path, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-                # Show last 100 lines for performance
-                last_lines = "".join(lines[-100:])
-            st.code(last_lines, language="text")
-        except Exception as e:
-            st.error(f"Impossibile leggere il log: {e}")
-    else:
-        st.info("Nessun log disponibile. Il bot non è ancora stato avviato o non ha prodotto output.")
+            st.info("Nessun trade registrato nel database.")
 
 
 if __name__ == "__main__":

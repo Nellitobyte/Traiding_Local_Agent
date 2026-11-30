@@ -1,119 +1,101 @@
-from typing import Dict, Any
-from datetime import datetime
 import datetime as dt_module
-from src.config import (
-    get_max_open_positions,
-    get_max_daily_drawdown_pct,
-    get_max_consecutive_losses
-)
+from datetime import datetime
+from typing import Any, Dict
 
-def normalize_symbol(symbol: str) -> str:
-    if not symbol:
-        return ""
-    if symbol.count(".") >= 2:
-        parts = symbol.split(".")
-        if len(parts) > 2:
-            symbol = parts[2]
-    symbol = symbol.split(".")[0]
-    for char in ["/", "-", " ", "_"]:
-        symbol = symbol.replace(char, "")
-    return symbol.upper()
+from src.config import get_app_config
+from src.models.assets import normalize_symbol
 
 
 def node_agente_interne(state: Dict[str, Any]) -> Dict[str, Any]:
     """
     Agente Gestione Emotiva e Comportamentale (Area 4).
-    Analizza lo stato del conto per prevenire revenge trading o
-    operazioni emotive.
-    I limiti sono configurabili via .env.
+    Verifica drawdown, perdite consecutive, limite posizioni, cutoff orario
+    (rispettando h24_mode) e duplicazione sull'asset.
     """
+    cfg = get_app_config()
     account = state.get("account_state", {})
 
-    consecutive_losses = account.get("consecutive_losses_today", 0)
-    daily_drawdown_pct = account.get("daily_drawdown_pct", 0.0)
-    overall_drawdown_pct = account.get(
-        "overall_drawdown_pct", account.get("drawdown_pct", 0.0)
+    consecutive_losses = int(account.get("consecutive_losses_today", 0))
+    daily_drawdown_pct = float(account.get("daily_drawdown_pct", 0.0))
+    overall_drawdown_pct = float(
+        account.get("overall_drawdown_pct", account.get("drawdown_pct", 0.0))
     )
-    positions_count = len(account.get("open_positions", []))
-
-    max_open_pos = get_max_open_positions()
-    max_daily_dd = get_max_daily_drawdown_pct()
-    max_cons_losses = get_max_consecutive_losses()
+    open_positions = account.get("open_positions", [])
+    positions_count = len(open_positions)
+    h24_mode = bool(state.get("h24_mode", False))
 
     is_blocked = False
     reasons = []
 
-    # Daily time cutoff check (21:00:00)
     current_date_str = state.get("current_date")
     if current_date_str:
-        try:
-            dt = dt_module.datetime.strptime(current_date_str, "%Y-%m-%d %H:%M:%S")
-        except ValueError:
+        dt = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                dt = dt_module.datetime.strptime(current_date_str[:19], fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
             dt = datetime.now()
     else:
         dt = datetime.now()
 
-    if dt.hour >= 21:
+    if not h24_mode and dt.hour >= 21:
         is_blocked = True
         reasons.append(
-            f"Regola Temporale Violata: Orario corrente {dt.strftime('%H:%M:%S')} superato o pari al cutoff (21:00:00)."
+            f"Regola Temporale Violata: Orario {dt.strftime('%H:%M:%S')} >= cutoff 21:00 (H24 disattivo)."
         )
 
-    if consecutive_losses >= max_cons_losses:
+    if consecutive_losses >= cfg.max_consecutive_losses:
         is_blocked = True
         reasons.append(
-            f"Regola Emotiva Violata: {consecutive_losses} perdite "
-            f"consecutive rilevate. Limite massimo: {max_cons_losses}."
+            f"Regola Emotiva Violata: {consecutive_losses} perdite consecutive "
+            f"(limite: {cfg.max_consecutive_losses})."
         )
 
-    if daily_drawdown_pct >= max_daily_dd:
+    if daily_drawdown_pct >= cfg.max_daily_drawdown_pct:
         is_blocked = True
         reasons.append(
-            f"Regola Rischio Violata: Drawdown giornaliero del "
-            f"{daily_drawdown_pct}% supera il limite di guardia ({max_daily_dd}%)."
+            f"Regola Rischio Violata: Drawdown giornaliero {daily_drawdown_pct:.2f}% "
+            f">= limite {cfg.max_daily_drawdown_pct:.2f}%."
         )
 
-    if overall_drawdown_pct >= 30.0:
+    if overall_drawdown_pct >= cfg.max_overall_drawdown_pct:
         is_blocked = True
         reasons.append(
-            f"Regola Rischio Violata: Drawdown complessivo del "
-            f"{overall_drawdown_pct}% supera il limite massimo (30.0%)."
+            f"Regola Rischio Violata: Drawdown complessivo {overall_drawdown_pct:.2f}% "
+            f">= limite {cfg.max_overall_drawdown_pct:.2f}%."
         )
 
-    if positions_count >= max_open_pos:
+    if positions_count >= cfg.max_open_positions:
         is_blocked = True
         reasons.append(
-            f"Regola Operativa Violata: Limite posizioni contemporanee raggiunto ({positions_count}/{max_open_pos})."
+            f"Regola Operativa Violata: Limite posizioni raggiunto ({positions_count}/{cfg.max_open_positions})."
         )
 
-    # R2: Prevention of Multiple Trading on Same Asset
-    current_symbol = state.get("current_symbol") or state.get("symbol")
-    if current_symbol:
-        normalized_current = normalize_symbol(current_symbol)
-        open_positions = account.get("open_positions", [])
+    current_symbol = state.get("current_symbol") or state.get("symbol") or ""
+    normalized_current = normalize_symbol(current_symbol)
+    has_open_pos = False
+    if normalized_current:
         for pos in open_positions:
-            pos_symbol = pos.get("symbol")
-            if (
-                pos_symbol
-                and normalize_symbol(pos_symbol) == normalized_current
-            ):
-                is_blocked = True
-                reasons.append(
-                    f"Regola Operativa Violata: Posizione già aperta per "
-                    f"l'asset {current_symbol} (rilevata corrispondenza "
-                    f"con {pos_symbol})."
-                )
+            pos_symbol = pos.get("symbol", "")
+            if pos_symbol and normalize_symbol(pos_symbol) == normalized_current:
+                has_open_pos = True
+                if not state.get("position_data"):
+                    is_blocked = True
+                    reasons.append(
+                        f"Regola Operativa Violata: Posizione già aperta per {current_symbol}."
+                    )
+                break
 
-    overall_drawdown_warning = overall_drawdown_pct >= 15.0
+    overall_drawdown_warning = overall_drawdown_pct >= cfg.warning_overall_drawdown_pct
 
-    internal_analysis = {
-        "is_blocked": is_blocked,
-        "overall_drawdown_warning": overall_drawdown_warning,
-        "reason": (
-            " | ".join(reasons)
-            if is_blocked
-            else "Nessun blocco emotivo. Mindset stabile."
-        )
+    return {
+        "internal_analysis": {
+            "is_blocked": is_blocked,
+            "has_open_position": has_open_pos,
+            "overall_drawdown_warning": overall_drawdown_warning,
+            "reason": " | ".join(reasons) if is_blocked else "Nessun blocco emotivo. Mindset stabile.",
+        }
     }
-
-    return {"internal_analysis": internal_analysis}

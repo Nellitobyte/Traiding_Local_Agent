@@ -1,409 +1,328 @@
 import os
-from typing import Dict, Any
-from pydantic import BaseModel, Field
-from langchain_google_genai import ChatGoogleGenerativeAI
+from typing import Any, Dict, Literal
+
+import requests
 from langchain_core.prompts import PromptTemplate
+from pydantic import BaseModel, Field
+
+from src.config import get_app_config
+from src.tools.gestione_matematica import calcola_parametri_ordine
 
 
 class TradingDecision(BaseModel):
-    action: str = Field(
-        description="Azione da eseguire: BUY, SELL, o HOLD"
+    action: Literal["BUY", "SELL", "HOLD"] = Field(
+        description="Azione da eseguire: BUY, SELL o HOLD"
     )
     reasoning: str = Field(
-        description="Spiegazione dettagliata basata sul Trading Plan"
+        min_length=10,
+        description="Spiegazione dettagliata basata sul contesto tecnico, macro e volatilità",
     )
     sl_atr_multiplier: float = Field(
         default=0.0,
-        description=(
-            "Moltiplicatore dell'ATR suggerito per lo SL (es. 1.0 o 1.5). Valore decimale puro, 0 se HOLD"
-        )
+        ge=0.0,
+        le=5.0,
+        description="Moltiplicatore ATR per Stop Loss (es. 1.0, 1.5, 2.0). 0 se HOLD",
     )
     tp_atr_multiplier: float = Field(
         default=0.0,
-        description=(
-            "Moltiplicatore dell'ATR suggerito per il TP (es. 2.0 o 3.0). Valore decimale puro, 0 se HOLD"
-        )
+        ge=0.0,
+        le=15.0,
+        description="Moltiplicatore ATR per Take Profit (deve garantire R:R >= 2.0). 0 se HOLD",
     )
     use_guaranteed_stop: bool = Field(
         default=False,
-        description="True se si vuole usare lo Stop Garantito per altissima volatilità o news in arrivo"
+        description="True solo se VIX > 25 o news ad alto impatto imminenti",
     )
     use_trailing_stop: bool = Field(
         default=True,
-        description="True se si vuole usare il Trailing Stop Nativo (fortemente consigliato per trend-following)"
+        description="True per attivare il trailing stop sui trade trend-following",
     )
+
+
+def _ollama_model_available(base_url: str, model_name: str) -> bool:
+    try:
+        resp = requests.get(f"{base_url.rstrip('/')}/api/tags", timeout=1.5)
+        if resp.status_code != 200:
+            return False
+        models = [m.get("name", "") for m in (resp.json().get("models") or [])]
+        return any(m == model_name or m.startswith(f"{model_name}:") for m in models)
+    except Exception:
+        return False
 
 
 def get_llm():
-    use_local = os.getenv("USE_LOCAL_MODEL", "true").lower() == "true"
+    """
+    Resolve LLM backend based on LLM_PROVIDER:
+    - 'rule_based': returns None (triggers deterministic institutional policy)
+    - 'gemini': ChatGoogleGenerativeAI
+    - 'ollama': ChatOllama
+    - 'auto': Gemini if key present -> Ollama if model installed -> rule_based fallback
+    """
+    cfg = get_app_config()
+    provider = cfg.llm_provider
     has_gemini_key = bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
-    if use_local or not has_gemini_key:
-        from langchain_ollama import ChatOllama
-        return ChatOllama(
-            model="qwen3.5:9b",
+
+    if provider == "rule_based":
+        return None
+
+    if provider == "gemini" or (provider == "auto" and has_gemini_key):
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        return ChatGoogleGenerativeAI(
+            model=cfg.gemini_model,
             temperature=0.0,
-            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+            max_retries=2,
         )
 
-    return ChatGoogleGenerativeAI(
-        model="gemini-2.5-pro",
-        temperature=0.0,
-        max_retries=2
+    if provider == "ollama" or (
+        provider == "auto" and _ollama_model_available(cfg.ollama_base_url, cfg.ollama_model)
+    ):
+        from langchain_ollama import ChatOllama
+
+        return ChatOllama(
+            model=cfg.ollama_model,
+            temperature=0.0,
+            base_url=cfg.ollama_base_url,
+        )
+
+    return None
+
+
+def _rule_based_decision(
+    *,
+    symbol: str,
+    trend_d1: str,
+    setup_h4: str,
+    vix: float,
+    adx_14: float,
+    rsi_14: float,
+    news_soon: bool,
+) -> TradingDecision:
+    """
+    Deterministic quantitative policy used when LLM_PROVIDER=rule_based
+    or when no external API / local Ollama daemon is available.
+    """
+    if setup_h4 == "SIDEWAYS_CHOPPY" or (adx_14 > 0 and adx_14 < 18.0):
+        return TradingDecision(
+            action="HOLD",
+            reasoning=(
+                f"[RuleBased] Mercato laterale su {symbol} (ADX={adx_14:.1f}, "
+                f"Setup={setup_h4}). Preservazione capitale."
+            ),
+            sl_atr_multiplier=0.0,
+            tp_atr_multiplier=0.0,
+            use_guaranteed_stop=False,
+            use_trailing_stop=False,
+        )
+
+    if trend_d1 == "BULLISH" and rsi_14 >= 76.0:
+        return TradingDecision(
+            action="HOLD",
+            reasoning=f"[RuleBased] RSI in ipercomprato estremo ({rsi_14:.1f}) su {symbol}. Attesa pullback.",
+            sl_atr_multiplier=0.0,
+            tp_atr_multiplier=0.0,
+        )
+    if trend_d1 == "BEARISH" and rsi_14 <= 24.0:
+        return TradingDecision(
+            action="HOLD",
+            reasoning=f"[RuleBased] RSI in ipervenduto estremo ({rsi_14:.1f}) su {symbol}. Attesa rimbalzo.",
+            sl_atr_multiplier=0.0,
+            tp_atr_multiplier=0.0,
+        )
+
+    if vix > 25.0:
+        sl_mult = 2.0
+    elif setup_h4 in ("STRONG_TREND_BULL", "STRONG_TREND_BEAR") or vix >= 15.0:
+        sl_mult = 1.5
+    else:
+        sl_mult = 1.0
+
+    tp_mult = round(sl_mult * 2.5, 2)
+    action: Literal["BUY", "SELL", "HOLD"] = (
+        "BUY" if trend_d1 == "BULLISH" else ("SELL" if trend_d1 == "BEARISH" else "HOLD")
     )
+
+    return TradingDecision(
+        action=action,
+        reasoning=(
+            f"[RuleBased] Segnale {action} su {symbol}: Trend D1={trend_d1}, "
+            f"Setup H4={setup_h4}, ADX={adx_14:.1f}, RSI={rsi_14:.1f}, VIX={vix:.1f}. "
+            f"SL={sl_mult}x ATR, TP={tp_mult}x ATR (R:R=2.5)."
+        ),
+        sl_atr_multiplier=sl_mult if action != "HOLD" else 0.0,
+        tp_atr_multiplier=tp_mult if action != "HOLD" else 0.0,
+        use_guaranteed_stop=(vix > 25.0 or news_soon),
+        use_trailing_stop=True,
+    )
+
+
+def _hold_payload(reasoning: str) -> Dict[str, Any]:
+    return {
+        "llm_decision": {
+            "action": "HOLD",
+            "reasoning": reasoning,
+            "rischio_eur": 0.0,
+            "size": 0.0,
+            "sl": 0.0,
+            "tp": 0.0,
+            "sl_distance": 0.0,
+            "tp_distance": 0.0,
+            "guaranteed_stop": False,
+            "use_trailing_stop": False,
+            "trailing_step": 0.0,
+        }
+    }
 
 
 def node_llm_decisionale(state: Dict[str, Any]) -> Dict[str, Any]:
     """
     Cervello Decisionale.
-    Prende lo stato di tutti gli agenti periferici e decide se operare.
+    Combina analisi AI strutturata (o policy deterministica) con calcolo
+    matematico multi-asset deterministico di SL, TP, Size e controllo R:R >= 2.0.
     """
-
     internal = state.get("internal_analysis", {})
     ext_analysis = state.get("external_analysis", {})
     trend = state.get("trend_analysis", {})
     market = state.get("market_data", {})
+    external_data = state.get("external_data") or {}
 
-    # Se uno degli agenti ha bloccato, il LLM non dovrebbe nemmeno operare
     if internal.get("is_blocked") or ext_analysis.get("is_blocked"):
-        return {
-            "llm_decision": {
-                "action": "HOLD",
-                "reasoning": (
-                    f"Bloccato dalle regole periferiche. "
-                    f"Interne: {internal.get('reason')}. "
-                    f"Esterne: {ext_analysis.get('reason')}."
-                ),
-                "rischio_eur": 0.0,
-                "size": 0.0,
-                "sl": 0.0,
-                "tp": 0.0
-            }
-        }
+        return _hold_payload(
+            f"Bloccato dalle regole periferiche. Interne: {internal.get('reason')}. "
+            f"Esterne: {ext_analysis.get('reason')}."
+        )
 
-    # Fast-Return: Limite posizioni (Difesa in Profondità)
-    account = state.get("account_state", {})
-    bot_positions = account.get("open_positions", [])
-    current_symbol = state.get("current_symbol")
-    if any(p.get("symbol") == current_symbol for p in bot_positions):
-        return {
-            "llm_decision": {
-                "action": "HOLD",
-                "reasoning": f"Posizione già aperta per {current_symbol}. Aperture multiple bloccate.",
-                "rischio_eur": 0.0,
-                "size": 0.0,
-                "sl": 0.0,
-                "tp": 0.0,
-                "sl_distance": 0.0,
-                "tp_distance": 0.0,
-                "guaranteed_stop": False,
-                "use_trailing_stop": False,
-                "trailing_step": 0.0
-            }
-        }
-
-    # Fast-Return Elettrico check
     if not trend.get("is_valid", False):
-        return {
-            "llm_decision": {
-                "action": "HOLD",
-                "reasoning": "Setup meccanico non valido (Fast-Return Elettrico).",
-                "rischio_eur": 0.0,
-                "size": 0.0,
-                "sl": 0.0,
-                "tp": 0.0,
-                "sl_distance": 0.0,
-                "tp_distance": 0.0,
-                "guaranteed_stop": False,
-                "use_trailing_stop": False,
-                "trailing_step": 0.0
-            }
-        }
+        return _hold_payload("Setup meccanico non valido.")
+
+    symbol = state.get("current_symbol", state.get("symbol", "UNKNOWN"))
+    vix_val = float(external_data.get("vix", 15.0))
+    news_soon = bool(external_data.get("high_impact_news_soon", False))
+    atr_val = float(market.get("atr", 0.0) or 0.0)
+    adx_14 = float(market.get("adx_14", trend.get("adx_14", 0.0)))
+    rsi_14 = float(market.get("rsi_14", trend.get("rsi_14", 50.0)))
+    ema50_dist = float(market.get("ema50_distance_pct", trend.get("ema50_distance_pct", 0.0)))
+    recent_candles = market.get("recent_candles", [])
+    macro_summary = ext_analysis.get("macro_summary", ext_analysis.get("reason", "OK"))
 
     llm = get_llm()
-    structured_llm = llm.with_structured_output(TradingDecision)
+    if llm is None:
+        decision_obj = _rule_based_decision(
+            symbol=symbol,
+            trend_d1=trend.get("trend_d1", "NEUTRAL"),
+            setup_h4=trend.get("setup_h4", "NONE"),
+            vix=vix_val,
+            adx_14=adx_14,
+            rsi_14=rsi_14,
+            news_soon=news_soon,
+        )
+    else:
+        structured_llm = llm.with_structured_output(TradingDecision)
+        prompt = PromptTemplate.from_template(
+            """Sei un trader professionista algoritmico istituzionale.
+Il tuo obiettivo primario è preservare il capitale; il profitto è secondario.
 
-    prompt = PromptTemplate.from_template(
-        """Sei un trader professionista algoritmico istituzionale.
-        Il tuo obiettivo primario è preservare il capitale; il profitto è secondario.
-        Rispondi esclusivamente in formato JSON aderendo strettamente a queste regole.
+STATO DEL MERCATO ({symbol}):
+- Prezzo Attuale (Bid/Ask): {bid} / {ask}
+- Trend D1 (vs EMA50): {trend_d1} (distanza da EMA50: {ema50_dist}%)
+- Setup H4 (su candele chiuse): {setup_h4}
+- ADX(14) H4: {adx_14} | RSI(14) H4: {rsi_14}
+- Ultime 3 candele H4 chiuse: {recent_candles}
+- ATR Daily (unità prezzo): {atr}
+- Volatilità VIX: {vix} | News ad alto impatto imminenti: {news_soon}
 
-        STATO DEL MERCATO ({symbol}):
-        - Prezzo Attuale (Bid/Ask): {bid} / {ask}
-        - Trend D1: {trend_d1}
-        - Setup H4: {setup_h4}
-        - Validità Setup Meccanico: {is_valid}
-        - Volatilità corrente (VIX): {vix}
-        - ATR (Volatilità giornaliera punti): {atr}
-        - News ad alto impatto imminenti (30 min): {news_soon}
+CONTESTO MACRO / HEADLINE REALI:
+{macro_summary}
 
-        ANALISI PERIFERICA:
-        - Emotiva/Interna: {internal_reason}
-        - Macro/Esterna (Testi/Discorsi FED/BCE/News): {external_reason}
+ANALISI PERIFERICA INTERNA:
+{internal_reason}
 
-        REGOLE DI RAGIONAMENTO (CHAIN OF THOUGHT):
-        Prima di emettere il verdetto, devi scrivere un'analisi dettagliata nel campo "reasoning" seguendo questi 4 step mentali:
-        1. Analisi del Trend e Lateralità: Il Trend D1 è chiaro (BULLISH/BEARISH) o ci sono segnali di mercato laterale, indecisione (SIDEWAYS, CHOPPY) o possibili falsi breakout?
-        2. Ponderazione Macroeconomica: Leggi attentamente il campo "Macro/Esterna". Ci sono discorsi recenti di banche centrali (FED, BCE) o dati sull'inflazione che supportano o contraddicono il trend tecnico? Qual è il peso di queste news rispetto all'azione dei prezzi?
-        3. Analisi della Volatilità: Dato il VIX a {vix}, siamo in un ambiente sicuro, instabile o di panico?
-        4. Calcolo del Rischio Dinamico: Di quanti pips/punti ho bisogno per posizionare uno Stop Loss in una zona tecnica sicura, al riparo dal "rumore" del mercato?
+REGOLE DECISIONALI:
+1. LATERALITÀ: Se ADX < 18 o le ultime candele H4 mostrano congestione/falsi breakout, scegli HOLD.
+2. MACRO: Se le headline macro contraddicono chiaramente la direzione tecnica, scegli HOLD.
+3. INGRESSO: Solo se Trend D1 e Setup H4 sono allineati (BULLISH=BUY, BEARISH=SELL).
+4. SL ATR MULTIPLIER: VIX < 15 -> ~1.0x | 15 <= VIX <= 25 o STRONG_TREND -> ~1.5x | VIX > 25 -> ~2.0x.
+5. RENDIMENTO: Imposta tp_atr_multiplier >= 2.0 * sl_atr_multiplier.
+6. STOP GARANTITO: True solo se VIX > 25 o news_soon=True.
+7. TRAILING STOP: True per operazioni trend-following."""
+        )
+        chain = prompt | structured_llm
+        try:
+            decision_obj = chain.invoke(
+                {
+                    "symbol": symbol,
+                    "bid": market.get("price_bid", 0.0),
+                    "ask": market.get("price_ask", 0.0),
+                    "trend_d1": trend.get("trend_d1", "NEUTRAL"),
+                    "ema50_dist": ema50_dist,
+                    "setup_h4": trend.get("setup_h4", "NONE"),
+                    "adx_14": adx_14,
+                    "rsi_14": rsi_14,
+                    "recent_candles": str(recent_candles),
+                    "atr": atr_val,
+                    "vix": vix_val,
+                    "news_soon": str(news_soon),
+                    "macro_summary": macro_summary,
+                    "internal_reason": internal.get("reason", "OK"),
+                }
+            )
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            is_conn_or_rate = any(
+                k in err_msg
+                for k in ("429", "resourceexhausted", "resource_exhausted", "ratelimit", "rate limit", "connection", "timeout", "quota")
+            ) or isinstance(exc, (ConnectionError, TimeoutError))
+            if is_conn_or_rate:
+                return _hold_payload(f"LLM rate limit/connessione: {exc}")
+            return _hold_payload(f"Errore invocazione LLM: {exc}")
 
-        REGOLE DECISIONALI (SEGUILE ALLA LETTERA):
-        1. FILTRO LATERALITÀ E FALSI SEGNALI: Se nel punto 1 deduci che il mercato è laterale, privo di direzionalità o a rischio di falso segnale, la tua azione DEVE ESSERE HOLD, anche se Validità Setup è True.
-        2. FILTRO MACROECONOMICO: Se le comunicazioni in "Macro/Esterna" sono fortemente contrarie al setup tecnico o generano eccessiva incertezza fondamentale, l'azione DEVE ESSERE HOLD.
-        3. INGRESSO: Se (e solo se) Validità Setup è True, il mercato è direzionale (BULLISH=BUY, BEARISH=SELL) e il quadro Macroeconomico è allineato o neutrale, puoi entrare a mercato.
-        4. GESTIONE DEL RISCHIO DINAMICA (Stop Loss):
-           - L'ATR (Average True Range) ti dice quanti punti si muove in media l'asset al giorno.
-           - Usa un multiplo dell'ATR (es. 1.0x o 1.5x) per suggerire 'sl_atr_multiplier', non inventare numeri a caso.
-           - VIX < 15: Stop Loss standard (es. 1.0x ATR).
-           - VIX tra 15 e 25: Stop Loss allargato per tollerare maggiore escursione (es. 1.5x ATR).
-           - VIX > 25: Altissima prudenza, distanze massime (es. 2.0x ATR).
-           - ECCEZIONE TREND FORTE: Se Setup H4 è 'STRONG_TREND_BULL' o 'STRONG_TREND_BEAR' (assenza di Pinbar), DEVI usare rigorosamente un fattore minimo di 1.5x ATR per lo Stop Loss, a prescindere dal VIX.
-        5. GESTIONE DEL RENDIMENTO: tp_atr_multiplier deve essere impostato a un moltiplicatore tale da garantire un Risk-to-Reward (R:R) di almeno 2.0 (TP >= 2 * SL).
-        6. STOP LOSS GARANTITO: Imposta 'use_guaranteed_stop' a True SOLO SE il VIX è > 25 oppure se 'News ad alto impatto imminenti' è True. Altrimenti lascialo a False.
-        7. TRAILING STOP: Dato che il tuo obiettivo è preservare il profitto sui mercati volatili, imposta sempre 'use_trailing_stop' a True per i trade trend-following.
+    action = decision_obj.action.upper()
+    if action not in ("BUY", "SELL"):
+        return _hold_payload(decision_obj.reasoning)
 
-        ATTENZIONE FINALE: Nel campo "action" puoi scrivere unicamente "BUY", "SELL" o "HOLD".
-        """
+    # Deterministic Multi-Asset Math Override
+    if atr_val <= 0.0:
+        return _hold_payload("Operazione rifiutata: ATR non disponibile (<= 0).")
+
+    account = state.get("account_state", {})
+    balance = float(account.get("balance", 10000.0))
+    risk_pct = 1.0 if internal.get("overall_drawdown_warning", False) else 1.5
+    is_long = action == "BUY"
+    entry_price = float(
+        market.get("price_ask", 0.0) if is_long else market.get("price_bid", 0.0)
+    )
+    vix_mult = float(ext_analysis.get("vix_size_multiplier", 1.0))
+
+    calc = calcola_parametri_ordine(
+        symbol=symbol,
+        balance=balance,
+        risk_pct=risk_pct,
+        entry_price=entry_price,
+        is_long=is_long,
+        sl_atr_multiplier=float(decision_obj.sl_atr_multiplier),
+        tp_atr_multiplier=float(decision_obj.tp_atr_multiplier),
+        atr_price=atr_val,
+        vix_multiplier=vix_mult,
     )
 
-    chain = prompt | structured_llm
+    if not calc.get("is_valid"):
+        return _hold_payload(f"Operazione rifiutata: {calc.get('reason')}")
 
-    try:
-        try:
-            external_data = state.get("external_data") or {}
-            vix_val = external_data.get("vix", 15.0)
-            decision_obj = chain.invoke({
-                "symbol": state.get("current_symbol", "UNKNOWN"),
-                "bid": market.get("price_bid", 0.0),
-                "ask": market.get("price_ask", 0.0),
-                "trend_d1": trend.get("trend_d1", "UNKNOWN"),
-                "setup_h4": trend.get("setup_h4", "UNKNOWN"),
-                "is_valid": str(trend.get("is_valid", False)),
-                "internal_reason": internal.get("reason", "OK"),
-                "external_reason": ext_analysis.get("reason", "OK"),
-                "vix": vix_val,
-                "atr": market.get("atr", 0.0),
-                "news_soon": str(external_data.get("high_impact_news_soon", False))
-            })
-        except Exception as e:
-            err_msg = str(e).lower()
-            is_rate_limit_or_conn = (
-                "429" in err_msg
-                or "resourceexhausted" in err_msg
-                or "resource_exhausted" in err_msg
-                or "ratelimit" in err_msg
-                or "rate_limit" in err_msg
-                or "rate limit" in err_msg
-                or "connection" in err_msg
-                or "timeout" in err_msg
-                or "connect" in err_msg
-                or "resource exhausted" in err_msg
-                or "quota" in err_msg
-                or isinstance(e, (ConnectionError, TimeoutError))
-            )
-            if is_rate_limit_or_conn:
-                print(
-                    f"[LLMDecisionale] Rate limit or connection issue "
-                    f"hit during LLM chain execution: {e}"
-                )
-                decision_dict = {
-                    "action": "HOLD",
-                    "reasoning": f"LLM rate limit was hit: {str(e)}",
-                    "rischio_eur": 0.0,
-                    "size": 0.0,
-                    "sl": 0.0,
-                    "tp": 0.0
-                }
-                return {"llm_decision": decision_dict}
-            else:
-                raise e
-
-        action = decision_obj.action.upper()
-        if action not in ["BUY", "SELL"]:
-            action = "HOLD"
-
-        reasoning_override = None
-        if action in ["BUY", "SELL"]:
-            atr_val = market.get("atr", 0.0)
-            if atr_val <= 0.0:
-                atr_val = 20.0  # Fallback di sicurezza
-
-            # L'LLM restituisce un moltiplicatore (es. 1.5). Dobbiamo convertirlo in pips reali!
-            sl_distance = decision_obj.sl_atr_multiplier * atr_val
-            tp_distance = decision_obj.tp_atr_multiplier * atr_val
-
-            if sl_distance <= 0.0:
-                action = "HOLD"
-                reasoning_override = "Operazione rifiutata: Rapporto R:R non valido, sl_distance <= 0.0."
-            elif (tp_distance / sl_distance) < 2.0:
-                action = "HOLD"
-                reasoning_override = f"Operazione rifiutata: Rapporto R:R su distanze LLM ({tp_distance / sl_distance:.2f}) inferiore a 2.0."
-
-        # Calcolo deterministico della Size e StopLoss finale se action != HOLD
-        if action in ["BUY", "SELL"]:
-            from src.tools.gestione_matematica import (
-                calcola_capitale_rischio,
-                calcola_size_forex_lotti,
-                calcola_size_unita,
-                calcola_risk_reward,
-            )
-
-            account = state.get("account_state", {})
-            balance = account.get("balance", 10000.0)
-
-            # Drawdown warning -> 1.0% risk, else 1.5%
-            has_warning = internal.get("overall_drawdown_warning", False)
-            percentuale_rischio = 1.0 if has_warning else 1.5
-            rischio_eur = calcola_capitale_rischio(
-                balance, percentuale_rischio
-            )
-
-            # sl_distance e tp_distance sono già calcolati in pips (moltiplicati per l'ATR) all'inizio del blocco if
-
-            # Guard against invalid SL/TP distances
-            if sl_distance <= 0.0 or tp_distance <= 0.0:
-                action = "HOLD"
-                decision_dict = {
-                    "action": "HOLD",
-                    "reasoning": (
-                        f"Operazione rifiutata: Distanze Stop Loss "
-                        f"({sl_distance}) o Take Profit ({tp_distance}) "
-                        f"non valide."
-                    ),
-                    "sl_distance": sl_distance,
-                    "tp_distance": tp_distance,
-                    "rischio_eur": 0.0,
-                    "size": 0.0,
-                    "sl": 0.0,
-                    "tp": 0.0
-                }
-            else:
-                # Determine absolute entry price and direction
-                if action == "BUY":
-                    entry_price = market.get("price_ask", 0.0)
-                    is_long = True
-                else:
-                    entry_price = market.get("price_bid", 0.0)
-                    is_long = False
-
-                symbol = state.get("current_symbol", state.get("symbol", ""))
-                base_symbol = symbol.split(".")[0] if symbol else ""
-                symbol_clean = "".join(c for c in base_symbol if c.isalnum())
-                is_forex = (len(symbol_clean) == 6 and symbol_clean.isalpha())
-
-                is_jpy = "JPY" in symbol.upper()
-                if is_forex:
-                    pip_size = 0.01 if is_jpy else 0.0001
-                else:
-                    pip_size = 0.01 if (is_jpy and entry_price <= 1000.0) else 1.0
-
-                # Calculate base size
-                if is_forex:
-                    size = calcola_size_forex_lotti(
-                        rischio_eur, sl_distance, valore_pip_per_lotto=9.0
-                    )
-                else:
-                    pip_value = market.get("pip_value", 1.0)
-                    size = calcola_size_unita(rischio_eur, sl_distance, pip_value)
-
-                # VIX size multiplier
-                vix_size_multiplier = ext_analysis.get(
-                    "vix_size_multiplier", 1.0
-                )
-                size = size * vix_size_multiplier
-
-                # Margin Safety Cap to prevent REJECTED Error 11 (insufficient margin)
-                if not is_forex and entry_price > 0:
-                    pip_value = market.get("pip_value", 1.0)
-                    # Limit to 5x leverage per single trade (safe for retail margin)
-                    max_notional = balance * 5.0 
-                    max_size_by_margin = max_notional / (entry_price * pip_value)
-                    if size > max_size_by_margin:
-                        size = max_size_by_margin
-
-                # Round size
-                if is_forex:
-                    size = round(size, 2)
-                else:
-                    size = max(0.5, round(size, 1))
-
-                if is_long:
-                    sl_price = entry_price - (sl_distance * pip_size)
-                    tp_price = entry_price + (tp_distance * pip_size)
-                else:
-                    sl_price = entry_price + (sl_distance * pip_size)
-                    tp_price = entry_price - (tp_distance * pip_size)
-
-                # Round prices
-                sl_price = round(sl_price, 5)
-                tp_price = round(tp_price, 5)
-
-                # Verify Risk-to-Reward ratio
-                try:
-                    rr = calcola_risk_reward(
-                        entry_price, sl_price, tp_price, is_long=is_long
-                    )
-                except Exception:
-                    rr = 0.0
-
-                if rr < 2.0:
-                    action = "HOLD"
-                    decision_dict = {
-                        "action": "HOLD",
-                        "reasoning": (
-                            f"Operazione rifiutata: Rapporto R:R "
-                            f"({rr:.2f}) inferiore a 2.0."
-                        ),
-                        "sl_distance": sl_distance,
-                        "tp_distance": tp_distance,
-                        "rischio_eur": 0.0,
-                        "size": 0.0,
-                        "sl": 0.0,
-                        "tp": 0.0,
-                        "guaranteed_stop": False,
-                        "use_trailing_stop": False,
-                        "trailing_step": 0.0
-                    }
-                else:
-                    trailing_step_val = max(10.0, round(sl_distance / 3.0, 1))
-                    decision_dict = {
-                        "action": action,
-                        "reasoning": decision_obj.reasoning,
-                        "sl_distance": sl_distance,
-                        "tp_distance": tp_distance,
-                        "rischio_eur": rischio_eur,
-                        "size": size,
-                        "sl": sl_price,
-                        "tp": tp_price,
-                        "guaranteed_stop": decision_obj.use_guaranteed_stop,
-                        "use_trailing_stop": decision_obj.use_trailing_stop,
-                        "trailing_step": trailing_step_val
-                    }
-        else:
-            decision_dict = {
-                "action": "HOLD",
-                "reasoning": reasoning_override if reasoning_override is not None else decision_obj.reasoning,
-                "sl_distance": decision_obj.sl_atr_multiplier,
-                "tp_distance": decision_obj.tp_atr_multiplier,
-                "rischio_eur": 0.0,
-                "size": 0.0,
-                "sl": 0.0,
-                "tp": 0.0,
-                "guaranteed_stop": False,
-                "use_trailing_stop": False,
-                "trailing_step": 0.0
-            }
-    except Exception as e:
-        decision_dict = {
-            "action": "HOLD",
-            "reasoning": f"Errore nell'invocazione del LLM: {str(e)}",
-            "rischio_eur": 0.0,
-            "size": 0.0,
-            "sl": 0.0,
-            "tp": 0.0,
-            "guaranteed_stop": False,
-            "use_trailing_stop": False,
-            "trailing_step": 0.0
+    return {
+        "llm_decision": {
+            "action": action,
+            "reasoning": decision_obj.reasoning,
+            "sl_distance": calc["sl_distance"],
+            "tp_distance": calc["tp_distance"],
+            "sl_pips": calc["sl_pips"],
+            "tp_pips": calc["tp_pips"],
+            "rischio_eur": calc["rischio_eur"],
+            "size": calc["size"],
+            "sl": calc["sl"],
+            "tp": calc["tp"],
+            "rr": calc["rr"],
+            "guaranteed_stop": bool(decision_obj.use_guaranteed_stop),
+            "use_trailing_stop": bool(decision_obj.use_trailing_stop),
+            "trailing_step": calc["trailing_step"],
         }
-
-    return {"llm_decision": decision_dict}
+    }

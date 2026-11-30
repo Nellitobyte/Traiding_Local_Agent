@@ -1,134 +1,123 @@
 import os
-import csv
 import uuid
-from typing import Dict, Any
+from typing import Any, Dict, Optional
+
+from langchain_core.runnables import RunnableConfig
+
+from src.storage.db import DatabaseManager
 
 
 def node_agente_trend(state: Dict[str, Any]) -> Dict[str, Any]:
     """
     Agente Gestione Operativa (Area 2).
-    Analizza la struttura a mercato (Trend D1 e Setup H4).
+    Valuta coerenza tra bias D1 (EMA 50), struttura H4 su candele chiuse e ADX/RSI.
     """
     market = state.get("market_data", {})
 
-    current_price = market.get("price_ask", 0.0)
-    ema50_d1 = market.get("d1_ema50", 0.0)
-    setup_h4 = market.get("h4_structure", "NONE")
+    current_price = float(market.get("price_ask", 0.0) or market.get("price_bid", 0.0))
+    ema50_d1 = float(market.get("d1_ema50", 0.0))
+    setup_h4 = str(market.get("h4_structure", "NONE"))
+    adx_14 = float(market.get("adx_14", 0.0))
+    rsi_14 = float(market.get("rsi_14", 50.0))
 
-    # Identificazione del Trend D1
     trend_d1 = "NEUTRAL"
-    if current_price > ema50_d1:
+    if ema50_d1 > 0 and current_price > ema50_d1:
         trend_d1 = "BULLISH"
-    elif current_price < ema50_d1:
+    elif ema50_d1 > 0 and current_price < ema50_d1:
         trend_d1 = "BEARISH"
 
-    # Verifica validità setup
     is_valid_setup = False
-    if trend_d1 == "BULLISH" and setup_h4 in ["PULLBACK_PINBAR_BULL", "STRONG_TREND_BULL"]:
-        is_valid_setup = True
-    elif trend_d1 == "BEARISH" and setup_h4 in ["PULLBACK_PINBAR_BEAR", "STRONG_TREND_BEAR"]:
-        is_valid_setup = True
+    if setup_h4 != "SIDEWAYS_CHOPPY":
+        if trend_d1 == "BULLISH" and setup_h4 in ("PULLBACK_PINBAR_BULL", "STRONG_TREND_BULL"):
+            is_valid_setup = True
+        elif trend_d1 == "BEARISH" and setup_h4 in ("PULLBACK_PINBAR_BEAR", "STRONG_TREND_BEAR"):
+            is_valid_setup = True
 
-    trend_analysis = {
-        "trend_d1": trend_d1,
-        "setup_h4": setup_h4,
-        "is_valid": is_valid_setup,
-        "summary": (
-            f"Trend D1 è {trend_d1}. Setup H4 rilevato: {setup_h4}. "
-            f"Condizione per entrare: {is_valid_setup}"
-        )
+    ema50_dist = float(market.get("ema50_distance_pct", 0.0))
+    if ema50_dist == 0.0 and ema50_d1 > 0 and current_price > 0:
+        ema50_dist = round(((current_price - ema50_d1) / ema50_d1) * 100.0, 3)
+
+    return {
+        "trend_analysis": {
+            "trend_d1": trend_d1,
+            "setup_h4": setup_h4,
+            "adx_14": adx_14,
+            "rsi_14": rsi_14,
+            "ema50_distance_pct": ema50_dist,
+            "is_valid": is_valid_setup,
+            "summary": (
+                f"Trend D1: {trend_d1} (dist. EMA50: {ema50_dist:+.2f}%). "
+                f"Setup H4: {setup_h4} | ADX: {adx_14:.1f} | RSI: {rsi_14:.1f} | "
+                f"Valido: {is_valid_setup}"
+            ),
+        }
     }
 
-    return {"trend_analysis": trend_analysis}
+
+def _resolve_db(config: Optional[RunnableConfig]) -> DatabaseManager:
+    configurable = (config or {}).get("configurable", {})
+    db = configurable.get("db")
+    if isinstance(db, DatabaseManager):
+        return db
+    return DatabaseManager()
 
 
-def node_agente_journal(state: Dict[str, Any]) -> Dict[str, Any]:
+def node_agente_journal(
+    state: Dict[str, Any],
+    config: Optional[RunnableConfig] = None,
+) -> Dict[str, Any]:
     """
     Agente Gestione Statistica (Area 3).
-    Formatta la decisione e la salva sul Trading Journal (CSV).
+    Registra aperture, chiusure e aggiornamenti su SQLite WAL (e opzionale export CSV).
     """
-    decision = state.get("llm_decision", {})
-    action = decision.get("action", "HOLD")
+    db = _resolve_db(config)
+    exec_result = state.get("execution_result") or {}
+    exec_type = exec_result.get("type", "")
 
-    # Resolve project root dynamically and obtain the target journal path
-    project_root = os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    )
-    env_path = os.getenv("TRADING_JOURNAL_PATH", "data/trading_journal.csv")
-
-    if os.path.isabs(env_path):
-        file_path = env_path
+    if exec_type == "CLOSE" and exec_result.get("ticket_id"):
+        closed = exec_result.get("closure") or {}
+        pnl_eur = float(closed.get("pnl_eur", 0.0))
+        db.record_trade_close(
+            ticket_id=exec_result["ticket_id"],
+            exit_price=closed.get("exit_price"),
+            pnl_eur=pnl_eur,
+            closed_at=closed.get("closed_at") or state.get("current_date"),
+            status="CLOSED",
+            notes=f"Chiusura dinamica Risk Manager: {exec_result.get('reasoning', '')}",
+        )
+        msg = f"Chiusura posizione {exec_result['ticket_id']} registrata (PnL: €{pnl_eur:+.2f})."
+    elif exec_type == "OPEN" and exec_result.get("ticket_id"):
+        decision = state.get("llm_decision", {})
+        action = decision.get("action", "HOLD")
+        symbol = state.get("current_symbol", "UNKNOWN")
+        ticket_id = exec_result["ticket_id"]
+        entry_price = float(exec_result.get("entry_price", 0.0))
+        db.record_trade_open(
+            {
+                "id": uuid.uuid4().hex[:8],
+                "ticket_id": ticket_id,
+                "opened_at": state.get("current_date", ""),
+                "symbol": symbol,
+                "direction": action,
+                "strategy": state.get("trend_analysis", {}).get("setup_h4", "UNKNOWN"),
+                "risk_eur": float(decision.get("rischio_eur", 0.0)),
+                "size": float(decision.get("size", 0.0)),
+                "entry_price": entry_price,
+                "sl": float(decision.get("sl", 0.0)),
+                "tp": float(decision.get("tp", 0.0)),
+                "emotional_state": state.get("internal_analysis", {}).get("reason", "Mindset stabile."),
+                "llm_reasoning": decision.get("reasoning", ""),
+                "notes": f"Ticket: {ticket_id}",
+            }
+        )
+        msg = f"Operazione {action} su {symbol} (Ticket {ticket_id}) registrata su SQLite."
+    elif exec_type == "UPDATE":
+        msg = f"Aggiornamento SL/TP per {exec_result.get('ticket_id')} registrato."
     else:
-        file_path = os.path.abspath(os.path.join(project_root, env_path))
+        msg = "Nessuna operazione eseguita da registrare."
 
-    file_exists = os.path.isfile(file_path)
+    export_csv = os.getenv("TRADING_JOURNAL_PATH", "").strip()
+    if export_csv:
+        db.export_trades_to_csv(export_csv)
 
-    headers = [
-        "ID", "Data_Ora", "Asset", "Dir.", "Strategia", "Rischio_EUR",
-        "Size", "StopLoss", "TakeProfit", "Esito_EUR", "Esito_R",
-        "Stato_Emotivo", "Motivazione_LLM", "Note_Errori"
-    ]
-
-    write_headers = True
-    if file_exists:
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                reader = csv.reader(f)
-                first_row = next(reader, None)
-                if first_row == headers:
-                    write_headers = False
-        except Exception:
-            pass
-
-    # Ensure the parent directory and the file with headers exist
-    try:
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        if write_headers:
-            with open(file_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(headers)
-    except Exception as e:
-        return {"journal_entry": f"Errore nella creazione del Journal: {e}"}
-
-    if action == "HOLD":
-        # Non registriamo nulla se non entriamo a mercato
-        return {
-            "journal_entry": (
-                "Nessuna operazione da registrare. Journal pronto/esistente."
-            )
-        }
-
-    # Preparazione riga CSV con ID unico e campi esito vuoti
-    unique_id = uuid.uuid4().hex[:8]
-    date = state.get("current_date", "UNKNOWN")
-    symbol = state.get("current_symbol", "UNKNOWN")
-    strategy = state.get("trend_analysis", {}).get("setup_h4", "UNKNOWN")
-    rischio_eur = decision.get("rischio_eur", 0.0)
-    size = decision.get("size", 0.0)
-    sl = decision.get("sl", 0.0)
-    tp = decision.get("tp", 0.0)
-    esito_eur = ""
-    esito_r = ""
-    stato_emotivo = state.get("internal_analysis", {}).get(
-        "reason", "Mindset stabile."
-    )
-    motivazione_llm = decision.get("reasoning", "")
-    ticket_id = decision.get("ticket_id", "")
-    note_errori = f"Ticket Broker: {ticket_id}" if ticket_id else ""
-
-    row_data = [
-        unique_id, date, symbol, action, strategy, rischio_eur,
-        size, sl, tp, esito_eur, esito_r, stato_emotivo, motivazione_llm,
-        note_errori
-    ]
-
-    try:
-        with open(file_path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(row_data)
-
-        entry_msg = f"Operazione {action} su {symbol} registrata nel Journal."
-    except Exception as e:
-        entry_msg = f"Errore nel salvataggio sul Journal: {e}"
-
-    return {"journal_entry": entry_msg}
+    return {"journal_entry": msg}
